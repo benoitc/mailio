@@ -726,6 +726,8 @@ Exit criteria:
 
 ### Phase 2: backend boundary and lexical index
 
+You can now compare live search with a bounded in-memory BM25 sample on selected accounts. This trial gathers overlap counts before building a persistent index. [Run the shadow comparison](../../apps/mailio_mcp/doc/shadow-search.md)
+
 Deliver:
 
 - normalized query plans;

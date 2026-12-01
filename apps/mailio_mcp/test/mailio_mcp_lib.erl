@@ -5,6 +5,7 @@
 %%% an MCP client wrapper that records tool calls, response bytes and
 %%% backend requests.
 -module(mailio_mcp_lib).
+-export([wait_sample/1]).
 
 -export([
     reachable/1,
@@ -370,4 +371,15 @@ read_data(S) ->
         {ok, <<".\r\n">>} -> ok;
         {ok, _} -> read_data(S);
         _ -> ok
+    end.
+
+wait_sample(0) ->
+    ct:fail({missing_shadow_sample, mailio_mcp_shadow:status()});
+wait_sample(N) ->
+    case mailio_mcp_shadow:status() of
+        #{completed := 1} = Status ->
+            Status;
+        _ ->
+            timer:sleep(20),
+            wait_sample(N - 1)
     end.

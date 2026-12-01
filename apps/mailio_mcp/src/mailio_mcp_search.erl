@@ -88,7 +88,9 @@ run(Principal, Args) ->
                         #{<<"q">> => QHash, <<"k">> => KeyOf(OutHit)}
                     )
                 end,
-                {ok, mailio_mcp_budget:fit(Env2, Out, CursorFun, Remaining =/= [])}
+                Reply = mailio_mcp_budget:fit(Env2, Out, CursorFun, Remaining =/= []),
+                mailio_mcp_shadow:offer(Principal, Q, After, Cov, Ages, Sorted, Limit),
+                {ok, Reply}
         end
     end.
 

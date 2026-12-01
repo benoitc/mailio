@@ -4,6 +4,7 @@
     {registered, [mailio_mcp_sup]},
     {mod, {mailio_mcp_app, []}},
     {applications, [kernel, stdlib, crypto, ssl, public_key, inets, mailio, barrel_mcp]},
+    {runtime_dependencies, ["barrel_vectordb-2.7.0"]},
     {env, []},
     {modules, []},
     {licenses, ["Apache-2.0"]}

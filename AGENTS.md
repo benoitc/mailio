@@ -12,7 +12,7 @@ An Erlang/OTP umbrella for mail. Erlang/OTP 28 or later and rebar3.
 |---|---|---|
 | `apps/mailio` | Mail protocol and MIME library: IMAP, POP3 and SMTP clients, RFC 5322, MIME parse and render, charsets, HTML to text. No database. | OTP only |
 | `apps/mailio_store` | Store, sync, search, threading, rules and the agent surface. Raw messages can be kept as files. | `mailio`, `barrel_docdb` |
-| `apps/mailio_mcp` | MCP server: find mail, read the part you need, draft and send | `mailio`, `barrel_mcp` |
+| `apps/mailio_mcp` | MCP server: find mail, read the part you need, draft and send | `mailio`, `barrel_mcp`, `barrel_vectordb` (BM25 trial) |
 
 `mailio` must stay free of the database, and `mailio_mcp` must not depend on
 `mailio_store`. Check with `rebar3 tree`.

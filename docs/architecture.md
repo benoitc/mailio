@@ -19,7 +19,7 @@ mailio is three Erlang applications in one repository. One is a library. The oth
 | App | What it is for | You use it when | Depends on |
 |---|---|---|---|
 | `mailio` | Speak the mail protocols and read and write messages | you want mail in your own code, or you are changing how a server is spoken to | OTP only |
-| `mailio_mcp` | Let an agent find mail, read the part it needs, and draft or send, on accounts that already exist | you want to give an MCP client access to a mailbox | `mailio`, `barrel_mcp` |
+| `mailio_mcp` | Let an agent find mail, read the part it needs, and draft or send, on accounts that already exist | you want to give an MCP client access to a mailbox | `mailio`, `barrel_mcp`, `barrel_vectordb` (BM25 trial) |
 | `mailio_store` | Keep a durable local copy: sync from a server, index, thread, apply rules, serve an agent API with grants | you want mail kept locally and queried without going back to the server | `mailio`, `barrel_docdb` |
 
 `mailio_mcp` must not depend on `mailio_store` or `barrel_docdb`, and `mailio` must not depend on either. `rebar3 tree` shows it, and a change that breaks the rule is a design change, not a fix.

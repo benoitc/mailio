@@ -550,3 +550,109 @@ measure_reductions(Fun) ->
         exit(P, kill),
         exit(measure_timeout)
     end.
+
+shadow_only_samples_authorized_fresh_text_searches_test() ->
+    with(fun(Srv, _) ->
+        Args = #{<<"text">> => <<"invoice">>, <<"group_copies">> => false},
+        {ok, Expected} = run(Args),
+        ?assertEqual(disabled, mailio_mcp_shadow:status()),
+        with_shadow([<<"other">>], 2000, fun() ->
+            {ok, Expected} = run(Args#{<<"refresh">> => true})
+        end),
+        with_shadow([<<"fake">>], 5000, fun() ->
+            {ok, _} = run(Args),
+            {ok, _} = run(Args#{<<"count_only">> => true, <<"refresh">> => true}),
+            {ok, _} = run(Args#{<<"subject">> => <<"bill">>, <<"refresh">> => true}),
+            ?assertEqual([], all_searches(Srv)),
+            {ok, Expected} = run(Args#{<<"refresh">> => true}),
+            #{last := #{sampled := 1, sample_capped := true, live_top := 2, live_in_sample := 1}} =
+                await_shadow(completed, 100),
+            ?assertEqual(1, length(all_searches(Srv)))
+        end)
+    end).
+
+shadow_deadline_releases_the_single_slot_test() ->
+    with(fun(Srv, _) ->
+        ok = mailio_fake_imap:set_option(Srv, meta_headers, true),
+        ok = mailio_fake_imap:set_option(Srv, stall_section, true),
+        Args = #{<<"text">> => <<"body">>, <<"group_copies">> => false, <<"refresh">> => true},
+        with_shadow([<<"fake">>], 800, fun() ->
+            {ok, #{<<"count">> := 2}} = run(Args),
+            await_section(Srv, 50),
+            ?assertMatch(#{state := running}, mailio_mcp_shadow:status()),
+            ?assertEqual([], ets:lookup(mailio_mcp_shadow, slot)),
+            #{state := idle, completed := 0} = await_shadow(timed_out, 100),
+            ok = mailio_fake_imap:set_option(Srv, stall_section, false),
+            {ok, _} = run(Args),
+            #{timed_out := 1} = await_shadow(completed, 100)
+        end)
+    end).
+
+shadow_drops_busy_offers_and_rechecks_access_test() ->
+    with(fun(Srv, _) ->
+        with_shadow([<<"fake">>], 2000, fun() ->
+            Pid = whereis(mailio_mcp_shadow),
+            ok = sys:suspend(Pid),
+            try
+                [
+                    begin
+                        {ok, _} = run(#{<<"text">> => <<"keyword">>, <<"refresh">> => true})
+                    end
+                 || _ <- lists:seq(1, 5)
+                ],
+                {message_queue_len, 1} = process_info(Pid, message_queue_len),
+                ok = application:set_env(mailio_mcp, principals, [])
+            after
+                ok = sys:resume(Pid)
+            end,
+            ?assertMatch(#{completed := 0}, await_shadow(failed, 100)),
+            ?assertEqual([], all_searches(Srv))
+        end)
+    end).
+
+with_shadow(Accounts, Ms, Fun) ->
+    ok = application:set_env(
+        mailio_mcp,
+        search,
+        #{mode => shadow, accounts => Accounts, sample_size => 1, deadline_ms => Ms}
+    ),
+    try
+        {ok, Pid} = mailio_mcp_shadow:start_link(),
+        try
+            Fun()
+        after
+            gen_server:stop(Pid)
+        end
+    after
+        ok = application:unset_env(mailio_mcp, search)
+    end.
+
+all_searches(Srv) ->
+    [C || C <- mailio_fake_imap:commands(Srv), binary:match(C, <<"UID SEARCH ALL">>) =/= nomatch].
+
+await_section(_, 0) ->
+    error(shadow_body_fetch_missing);
+await_section(Srv, N) ->
+    case
+        lists:any(
+            fun(C) -> binary:match(C, <<"BODY.PEEK[1]">>) =/= nomatch end,
+            mailio_fake_imap:commands(Srv)
+        )
+    of
+        true ->
+            ok;
+        false ->
+            timer:sleep(10),
+            await_section(Srv, N - 1)
+    end.
+
+await_shadow(_, 0) ->
+    error({shadow_did_not_finish, mailio_mcp_shadow:status()});
+await_shadow(Key, N) ->
+    case mailio_mcp_shadow:status() of
+        #{Key := 1} = Status ->
+            Status;
+        _ ->
+            timer:sleep(20),
+            await_shadow(Key, N - 1)
+    end.

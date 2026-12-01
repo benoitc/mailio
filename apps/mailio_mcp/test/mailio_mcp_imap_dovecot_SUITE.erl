@@ -11,6 +11,7 @@
 
 -export([all/0, init_per_suite/1, end_per_suite/1, init_per_testcase/2]).
 -export([
+    shadow_compares_body_matches/1,
     advertises_qresync/1,
     search_and_read/1,
     reading_keeps_mail_unread/1,
@@ -32,6 +33,7 @@
 
 all() ->
     [
+        shadow_compares_body_matches,
         advertises_qresync,
         search_and_read,
         reading_keeps_mail_unread,
@@ -521,3 +523,48 @@ wrong_password_is_not_retried(_) ->
     }),
     true = erlang:monotonic_time(millisecond) - T0 < 20000,
     ok.
+
+shadow_compares_body_matches(Config) ->
+    _ = seed_three(),
+    Id = <<"dovecot">>,
+    Principal = <<"reader">>,
+    Settings = [
+        {data_dir, filename:join(?config(priv_dir, Config), "shadow")},
+        {accounts, [account()]},
+        {principals, [#{id => Principal, grants => #{Id => #{role => read, identities => []}}}]},
+        {search, #{mode => shadow, accounts => [Id]}}
+    ],
+    Old = [{K, application:get_env(mailio_mcp, K)} || {K, _} <- Settings],
+    ok = application:set_env([{mailio_mcp, Settings}]),
+    try
+        {ok, Sup} = mailio_mcp_sup:start_link(),
+        try
+            {ok, #{<<"count">> := 1}} = mailio_mcp_search:run(
+                Principal,
+                #{<<"account_ids">> => [Id], <<"text">> => <<"merci">>}
+            ),
+            #{
+                last := #{
+                    sampled := 3,
+                    live_top := 1,
+                    bm25_top := 1,
+                    overlap := 1,
+                    sample_capped := false
+                }
+            } = mailio_mcp_lib:wait_sample(300),
+            [#{uid := Uid}] = hits(#{text => <<"merci">>}),
+            [Flags] = flags_of(Uid),
+            false = lists:member(<<"\\seen">>, Flags)
+        after
+            unlink(Sup),
+            gen_server:stop(Sup)
+        end
+    after
+        lists:foreach(
+            fun
+                ({K, undefined}) -> application:unset_env(mailio_mcp, K);
+                ({K, {ok, V}}) -> application:set_env(mailio_mcp, K, V)
+            end,
+            Old
+        )
+    end.

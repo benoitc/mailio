@@ -4,6 +4,10 @@
 
 ### mailio_mcp
 
+#### Added
+
+- You can compare live keyword searches with BM25 on a small read-only mailbox sample. You choose the accounts. Search results still come from the mail server.
+
 #### Changed
 
 - A `count_only` search no longer fetches message fingerprints for copy grouping. It counts occurrences, and when two or more hits share a Message-ID the count is reported as approximate, because a grouped search may merge copies.

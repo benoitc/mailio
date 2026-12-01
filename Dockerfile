@@ -3,14 +3,14 @@
 # See apps/mailio_mcp/doc/docker.md for how to run it.
 
 FROM erlang:28 AS build
-# barrel_mcp's HTTP stack builds a small native library with cmake
+# The HTTP stack and search dependencies use CMake.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends cmake build-essential \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
 # The server needs mailio and mailio_mcp only. Without the store, the build
-# skips barrel_docdb and its native database.
+# skips barrel_docdb.
 RUN rm -rf apps/mailio_store \
  && rebar3 compile
 
