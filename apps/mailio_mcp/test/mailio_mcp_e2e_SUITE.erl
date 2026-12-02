@@ -860,7 +860,12 @@ pop3_adapter(_Config) ->
     ),
     mailio_mcp_lib:stop_http(),
     mailio_mcp_lib:stop_app(),
-    ok = mailio_mcp_lib:start_app(?DIR, [Pop], undefined),
+    ok = application:set_env(mailio_mcp, search, #{mode => shadow, accounts => [<<"pop">>]}),
+    try
+        mailio_mcp_lib:start_app(?DIR, [Pop], undefined)
+    after
+        application:unset_env(mailio_mcp, search)
+    end,
     mailio_mcp_lib:start_http(),
     Pdf = crypto:strong_rand_bytes(1500),
     mailio_mcp_lib:smtp_send(
@@ -870,7 +875,7 @@ pop3_adapter(_Config) ->
             from => <<"a@vendor.test">>,
             to => <<"bob@example.test">>,
             subject => <<"Pop invoice">>,
-            body => <<"Pay.\r\n">>,
+            body => <<"Pay shadowbodytoken.\r\n">>,
             attachment => {<<"inv.pdf">>, <<"application/pdf">>, Pdf},
             date => <<"Mon, 30 Mar 2026 10:00:00 +0000">>
         })
@@ -892,6 +897,15 @@ pop3_adapter(_Config) ->
         <<"accounts">>, Caps
     ),
     [<<"sent_at">>, <<"first_seen_at">>] = Bases,
+    %% The live POP3 search checks headers. Only the independent sample reads the body.
+    #{<<"count">> := 0} = ok(
+        mailio_mcp_lib:call(C, <<"mail_search">>, #{
+            <<"text">> => <<"shadowbodytoken">>, <<"time_basis">> => <<"sent_at">>
+        })
+    ),
+    #{last := #{live_top := 0, sampled := Sampled, bm25_top := 1, overlap := 0}} =
+        mailio_mcp_lib:wait_sample(300),
+    true = Sampled >= 2,
     %% sent_at works, found by header text; the attachment indicator comes from Content-Type
     R = ok(
         mailio_mcp_lib:call(C, <<"mail_search">>, #{

@@ -17,6 +17,7 @@ init([]) ->
             id => send_workers,
             start => {mailio_mcp_send_workers, start_link, []},
             type => supervisor
-        }
+        },
+        #{id => shadow, start => {mailio_mcp_shadow, start_link, []}}
     ],
     {ok, {#{strategy => rest_for_one, intensity => 5, period => 10}, Children}}.

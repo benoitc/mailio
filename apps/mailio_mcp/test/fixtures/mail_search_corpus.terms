@@ -1,0 +1,97 @@
+%% Mail-shaped search corpus with relevance judgments (Phase 0 of the MCP
+%% indexed search plan, docs/review/2026-11-26-mcp-search-with-barrel-vectordb-plan.md).
+%%
+%% Read message and judgment terms with file:consult/1:
+%%   {message, Id, Msg}   a fixture message; Msg has from, to, subject,
+%%                        date (RFC 5322), body, and optional mailbox, flags,
+%%                        msgid and html body marker
+%%   {judgment, Case, Query, RelevantIds}
+%%                        for the named case, the query terms and the message
+%%                        ids a correct search returns
+%%
+%% The Phase 0 measurement in docs/review/phase0-hex loads these cases.
+{message, <<"inv1">>, #{
+    from => <<"billing@vendor.test">>, to => <<"me@example.test">>,
+    subject => <<"Invoice 2026-114 for March">>,
+    date => <<"Tue, 3 Mar 2026 09:00:00 +0000">>,
+    body => <<"Your invoice 2026-114 total is 480 EUR. Please pay by 31 March.">>,
+    mailbox => <<"INBOX">>}}.
+{message, <<"inv2">>, #{
+    from => <<"other@shop.test">>, to => <<"me@example.test">>,
+    subject => <<"Your order confirmation">>,
+    date => <<"Tue, 3 Mar 2026 10:00:00 +0000">>,
+    body => <<"Thanks for your order of a coffee grinder.">>,
+    mailbox => <<"INBOX">>}}.
+{message, <<"syn1">>, #{
+    from => <<"hr@corp.test">>, to => <<"me@example.test">>,
+    subject => <<"Holiday request approved">>,
+    date => <<"Wed, 4 Mar 2026 09:00:00 +0000">>,
+    body => <<"Your vacation days from 12 May are approved.">>,
+    mailbox => <<"INBOX">>}}.
+{message, <<"typo1">>, #{
+    from => <<"news@weekly.test">>, to => <<"me@example.test">>,
+    subject => <<"Weekly digest">>,
+    date => <<"Thu, 5 Mar 2026 09:00:00 +0000">>,
+    body => <<"This week in Erlang: releases, benchmarks and a recipients guide.">>,
+    mailbox => <<"INBOX">>}}.
+{message, <<"reply1">>, #{
+    from => <<"me@example.test">>, to => <<"billing@vendor.test">>,
+    subject => <<"Re: Invoice 2026-114 for March">>,
+    date => <<"Tue, 3 Mar 2026 11:00:00 +0000">>,
+    body => <<"Thanks.\n\nOn Tue, 3 Mar 2026, billing@vendor.test wrote:\n> Your invoice 2026-114 total is 480 EUR.\n">>,
+    msgid => <<"<reply1@x>">>, in_reply_to => <<"<inv1@x>">>,
+    mailbox => <<"Sent">>}}.
+{message, <<"news1">>, #{
+    from => <<"news@weekly.test">>, to => <<"me@example.test">>,
+    subject => <<"Weekly digest">>,
+    date => <<"Thu, 12 Mar 2026 09:00:00 +0000">>,
+    body => <<"erlang erlang erlang release benchmarks release erlang">>,
+    mailbox => <<"INBOX">>}}.
+{message, <<"news2">>, #{
+    from => <<"news@weekly.test">>, to => <<"me@example.test">>,
+    subject => <<"Weekly digest">>,
+    date => <<"Thu, 19 Mar 2026 09:00:00 +0000">>,
+    body => <<"erlang erlang erlang dialyzer release erlang">>,
+    mailbox => <<"INBOX">>}}.
+{message, <<"ml1">>, #{
+    from => <<"ami@paris.test">>, to => <<"me@example.test">>,
+    subject => <<"Rendez-vous jeudi">>,
+    date => <<"Fri, 6 Mar 2026 09:00:00 +0000">>,
+    body => <<"Le café de jeudi est reporté. On se voit la semaine prochaine."/utf8>>,
+    mailbox => <<"INBOX">>}}.
+{message, <<"html1">>, #{
+    from => <<"style@brand.test">>, to => <<"me@example.test">>,
+    subject => <<"Spring collection">>,
+    date => <<"Sat, 7 Mar 2026 09:00:00 +0000">>,
+    body => <<"Spring collection lookbook">>,
+    html => <<"<html><body><h1>Spring collection</h1><p>New coats and scarves in the lookbook.</p></body></html>">>,
+    mailbox => <<"INBOX">>}}.
+{message, <<"copy1">>, #{
+    from => <<"billing@vendor.test">>, to => <<"me@example.test">>,
+    subject => <<"Invoice 2026-114 for March">>,
+    date => <<"Tue, 3 Mar 2026 09:05:00 +0000">>,
+    body => <<"Your invoice 2026-114 total is 480 EUR. Please pay by 31 March.">>,
+    msgid => <<"<inv1@x>">>,
+    mailbox => <<"Archive">>}}.
+{message, <<"flag1">>, #{
+    from => <<"boss@corp.test">>, to => <<"me@example.test">>,
+    subject => <<"Budget review">>,
+    date => <<"Sun, 8 Mar 2026 09:00:00 +0000">>,
+    body => <<"The budget review moved to Tuesday. Bring the recipients list.">>,
+    mailbox => <<"INBOX">>, flags => [<<"\\Seen">>]}}.
+{message, <<"flag2">>, #{
+    from => <<"boss@corp.test">>, to => <<"me@example.test">>,
+    subject => <<"Budget review">>,
+    date => <<"Sun, 8 Mar 2026 09:00:00 +0000">>,
+    body => <<"The budget review moved to Tuesday. Bring the recipients list.">>,
+    mailbox => <<"Newsletters">>}}.
+{judgment, invoice_number, <<"2026-114">>, [<<"inv1">>, <<"reply1">>, <<"copy1">>]}.
+{judgment, sender_and_date, <<"from billing@vendor.test on 2026-03-03">>, [<<"inv1">>, <<"copy1">>]}.
+{judgment, synonyms, <<"holiday vacation days off">>, [<<"syn1">>]}.
+{judgment, misspelling, <<"wekly digest">>, [<<"typo1">>, <<"news1">>, <<"news2">>]}.
+{judgment, quoted_reply, <<"invoice 2026-114">>, [<<"inv1">>, <<"reply1">>, <<"copy1">>]}.
+{judgment, repeated_terms, <<"erlang release">>, [<<"news1">>, <<"news2">>, <<"typo1">>]}.
+{judgment, multilingual, <<"café reporté"/utf8>>, [<<"ml1">>]}.
+{judgment, html_only, <<"lookbook coats">>, [<<"html1">>]}.
+{judgment, copies, <<"invoice 2026-114">>, [<<"inv1">>, <<"reply1">>, <<"copy1">>]}.
+{judgment, mailbox_or_flags, <<"budget review unread in Newsletters">>, [<<"flag2">>]}.
