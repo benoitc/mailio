@@ -247,8 +247,8 @@ seed_three() ->
         msg(#{
             from => <<"a@x.test">>,
             to => <<"me@x.test">>,
-            subject => <<"Caf\xc3\xa9 noir"/utf8>>,
-            body => <<"Un caf\xc3\xa9, merci.\r\n"/utf8>>
+            subject => <<"Café noir"/utf8>>,
+            body => <<"Un café, merci.\r\n"/utf8>>
         })
     ),
     append(
@@ -276,13 +276,13 @@ search_and_read(_) ->
     [<<"Invoice 2026">>] = subjects(hits(#{from => <<"vendor">>})),
     [<<"Lunch">>] = subjects(hits(#{text => <<"Noon">>})),
     %% flags and attachments
-    [<<"Caf\xc3\xa9 noir"/utf8>>, <<"Invoice 2026">>] = subjects(hits(#{unread => true})),
+    [<<"Café noir"/utf8>>, <<"Invoice 2026">>] = subjects(hits(#{unread => true})),
     [<<"Lunch">>] = subjects(hits(#{unread => false})),
     [<<"Invoice 2026">>] = subjects(hits(#{has_attachment => true})),
     %% exact time window on the received date (inclusive start, exclusive end)
     {ok, S, _} = mailio_mcp_time:parse_bound(<<"2026-03-11T00:00:00Z">>, undefined),
     {ok, E, _} = mailio_mcp_time:parse_bound(<<"2026-03-12T00:00:00Z">>, undefined),
-    [<<"Caf\xc3\xa9 noir"/utf8>>] = subjects(hits(#{since => S, before => E})),
+    [<<"Café noir"/utf8>>] = subjects(hits(#{since => S, before => E})),
     %% read the message with the attachment, then fetch just that part
     [Inv] = hits(#{subject => <<"Invoice">>}),
     Loc = maps:with([mailbox, uv, uid], Inv),
@@ -310,8 +310,8 @@ reading_keeps_mail_unread(_) ->
 utf8_search_uses_a_literal(_) ->
     seed_three(),
     %% a subject with a non-ASCII character goes to the server as a literal
-    [<<"Caf\xc3\xa9 noir"/utf8>>] = subjects(hits(#{subject => <<"Caf\xc3\xa9"/utf8>>})),
-    [<<"Caf\xc3\xa9 noir"/utf8>>] = subjects(hits(#{text => <<"caf\xc3\xa9"/utf8>>})),
+    [<<"Café noir"/utf8>>] = subjects(hits(#{subject => <<"Café"/utf8>>})),
+    [<<"Café noir"/utf8>>] = subjects(hits(#{text => <<"café"/utf8>>})),
     ok.
 
 utf7_mailbox_name(_) ->
@@ -608,6 +608,7 @@ persistent_keyword_index(Config) ->
                 keyword_query(Page),
             #{<<"hits">> := [#{<<"subject">> := <<"Lunch">>}]} =
                 keyword_query(Page#{<<"cursor">> => Token}),
+            filtered_keyword_queries(Args, Uid),
             purge(Box),
             #{<<"count">> := 0, <<"freshness">> := #{<<"source">> := <<"server">>}} = keyword_query(
                 Args
@@ -627,6 +628,52 @@ persistent_keyword_index(Config) ->
             Old
         )
     end.
+
+filtered_keyword_queries(Args, InvoiceUid) ->
+    Query = Args#{
+        <<"text">> => <<"invoice pay lunch">>,
+        <<"from">> => <<"b@x.test">>,
+        <<"to">> => <<"me@x.test">>,
+        <<"subject">> => <<"Lunch">>,
+        <<"unread">> => false
+    },
+    Old = application:get_env(mailio_mcp, limits),
+    Limits = application:get_env(mailio_mcp, limits, #{}),
+    ok = application:set_env(mailio_mcp, limits, Limits#{max_candidates => 1}),
+    try
+        #{
+            <<"hits">> := [#{<<"subject">> := <<"Lunch">>}],
+            <<"count_approximate">> := false,
+            <<"freshness">> := #{<<"source">> := <<"keyword_index">>}
+        } = keyword_query(Query),
+        lists:foreach(
+            fun({K, V}) ->
+                #{<<"count">> := 0, <<"freshness">> := #{<<"source">> := <<"keyword_index">>}} =
+                    keyword_query(Query#{K => V})
+            end,
+            [
+                {<<"from">>, <<"absent">>},
+                {<<"to">>, <<"absent">>},
+                {<<"subject">>, <<"absent">>},
+                {<<"unread">>, true}
+            ]
+        )
+    after
+        case Old of
+            undefined -> application:unset_env(mailio_mcp, limits);
+            {ok, Value} -> application:set_env(mailio_mcp, limits, Value)
+        end
+    end,
+    #{<<"count">> := 1, <<"freshness">> := #{<<"source">> := <<"keyword_index">>}} =
+        keyword_query(Args#{<<"text">> => <<"merci">>, <<"subject">> => <<"Café"/utf8>>}),
+    Page = Args#{<<"text">> => <<"invoice pay merci">>, <<"unread">> => true, <<"limit">> => 1},
+    #{<<"next_cursor">> := Cursor} = keyword_query(Page),
+    with_conn(fun(C) ->
+        run(C, [<<"SELECT INBOX">>]),
+        run(C, [<<"UID STORE ">>, integer_to_binary(InvoiceUid), <<" +FLAGS.SILENT (\\Seen)">>])
+    end),
+    {error, cursor_query_mismatch} =
+        mailio_mcp_search:run(<<"reader">>, Page#{<<"cursor">> => Cursor}).
 
 with_keyword_sup(Fun) ->
     {ok, Sup} = mailio_mcp_sup:start_link(),

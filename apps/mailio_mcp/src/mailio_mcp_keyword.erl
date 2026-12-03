@@ -16,7 +16,7 @@ lookup(
 ) when
     is_binary(T), byte_size(T) > 0, byte_size(T) =< 512
 ->
-    Filters = [since, before, from, to, subject, unread, has_attachment],
+    Filters = [since, before, has_attachment],
     case
         {
             configured_limit(Id, Box),
@@ -56,17 +56,27 @@ serve(P, #{id := Id} = Account, Box, Q, Max, CountOnly) ->
             Limit = min(Max, maps:get(max_candidates, Q)),
             Scored = barrel_vectordb_bm25:search(Index, maps:get(text, Q), Max),
             Ranked = lists:sort([{-Score, binary_to_integer(K)} || {K, Score} <- Scored]),
-            Take = [Uid || {_, Uid} <- lists:sublist(Ranked, Limit)],
-            case mailio_mcp_imap:keyword_hits(Account, Box, UV, Uids, Take) of
-                {ok, Hits} ->
+            Ids = [Uid || {_, Uid} <- Ranked],
+            Filters = maps:filter(
+                fun(_, V) -> V =/= undefined end, maps:with([from, to, subject, unread], Q)
+            ),
+            case mailio_mcp_imap:keyword_hits(Account, Box, UV, Uids, Ids, Filters, Limit) of
+                {ok, Hits, Eligible} ->
                     ok = mailio_mcp_authz:check(P, Id, read),
                     {ok, Account} = mailio_mcp_config:account(Id),
+                    State =
+                        case map_size(Filters) of
+                            0 -> {Scope, UV, Uids};
+                            _ -> {Scope, UV, Uids, Eligible}
+                        end,
                     Revision = binary:encode_hex(
-                        crypto:hash(sha256, term_to_binary({Scope, UV, Uids})), lowercase
+                        crypto:hash(sha256, term_to_binary(State)), lowercase
                     ),
                     Ordered = [H#{keyword_rank => N} || {N, H} <- lists:enumerate(Hits)],
-                    {ok, Ordered, #{capped => length(Ranked) > Limit, candidates => length(Take)},
+                    {ok, Ordered, #{capped => length(Eligible) > Limit, candidates => length(Hits)},
                         Revision};
+                {error, unavailable_filter} ->
+                    fallback;
                 _ ->
                     schedule(P, Id, Box, CountOnly)
             end;

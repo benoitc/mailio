@@ -728,7 +728,7 @@ Exit criteria:
 
 You can now compare live search with a bounded in-memory BM25 sample on selected accounts. This trial gathers overlap counts before building a persistent index. [Run the shadow comparison](../../apps/mailio_mcp/doc/shadow-search.md)
 
-The single-mailbox IMAP prototype serves BM25 results after checking the inventory and generation. It checkpoints background reads and uses live search during a rebuild. Structured filters still go to the server. [Try the prototype](../../apps/mailio_mcp/doc/keyword-search.md)
+The single-mailbox IMAP prototype serves BM25 results after checking the inventory and generation. It checkpoints background reads and uses live search during a rebuild. Sender, recipient, subject and read status now narrow ranked results before the candidate limit. Date and attachment filters still use live search. [Try the prototype](../../apps/mailio_mcp/doc/keyword-search.md)
 
 Deliver:
 

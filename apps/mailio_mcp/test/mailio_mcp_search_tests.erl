@@ -694,6 +694,18 @@ keyword_inventory_requires_complete_current_uids_test() ->
         lists:foreach(
             fun(Mode) ->
                 ok = mailio_fake_imap:set_search(Srv, Mode),
+                ?assertEqual(
+                    {error, unavailable_filter},
+                    mailio_mcp_imap:keyword_hits(
+                        Acc, Box, UV, [100, 101], [100], #{subject => <<"first">>}, 1
+                    )
+                )
+            end,
+            [none, junk, outside]
+        ),
+        lists:foreach(
+            fun(Mode) ->
+                ok = mailio_fake_imap:set_search(Srv, Mode),
                 ?assertMatch({error, _}, mailio_mcp_imap:keyword_inventory(Acc, Box, 2))
             end,
             [none, empty, junk, outside]
@@ -712,7 +724,7 @@ partial_keyword_backfill_resumes_and_reused_uids_get_new_terms_test() ->
         Q = #{<<"text">> => <<"first">>, <<"group_copies">> => false},
         try
             with_keyword_owner(fun() ->
-                {ok, _} = run(Q#{<<"subject">> => <<"first">>}),
+                {ok, _} = run(Q#{<<"has_attachment">> => true}),
                 {ok, _} = run(Q#{<<"mailbox">> => <<"Archive">>}),
                 #{completed := 0, failed := 0, state := idle} = mailio_mcp_shadow:status(),
                 {ok, _} = run(Q),

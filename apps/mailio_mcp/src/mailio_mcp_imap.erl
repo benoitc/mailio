@@ -19,7 +19,7 @@
     excerpts/3
 ]).
 -export([parse_bodystructure/1, is_attachment/1, body_part/1]).
--export([center_excerpt/2, keyword_inventory/3, keyword_hits/5]).
+-export([center_excerpt/2, keyword_inventory/3, keyword_hits/5, keyword_hits/7]).
 
 -define(HDR_FIELDS, <<"FROM TO CC REPLY-TO SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES">>).
 -define(FETCH_META,
@@ -357,6 +357,12 @@ inventory(C, Box, Max) ->
     end.
 
 inventory_answer(Events, UV, Count) ->
+    case strict_search_answer(Events, Count) of
+        {ok, Uids} when length(Uids) =:= Count -> {ok, UV, Uids};
+        _ -> {error, incomplete_inventory}
+    end.
+
+strict_search_answer(Events, Max) ->
     Answers = [Uids || {search, Uids} <- Events],
     Invalid = [
         bad
@@ -365,10 +371,10 @@ inventory_answer(Events, UV, Count) ->
         re:run(Line, <<"^SEARCH(?: |$)">>, [caseless, {capture, none}]) =:= match
     ],
     case {Invalid, Answers} of
-        {[], [Ids]} when length(Ids) =:= Count ->
+        {[], [Ids]} when length(Ids) =< Max ->
             Uids = lists:usort(Ids),
-            case length(Uids) =:= Count of
-                true -> {ok, UV, Uids};
+            case length(Uids) =:= length(Ids) of
+                true -> {ok, Uids};
                 false -> {error, incomplete_inventory}
             end;
         _ ->
@@ -377,21 +383,55 @@ inventory_answer(Events, UV, Count) ->
 
 %% Hydrate only current UIDs and recheck the complete inventory after FETCH.
 keyword_hits(Account, Box, UV, All, Ranked) ->
+    case keyword_hits(Account, Box, UV, All, Ranked, #{}, length(Ranked)) of
+        {ok, Hits, _} -> {ok, Hits};
+        Error -> Error
+    end.
+
+keyword_hits(Account, Box, UV, All, Ranked, Filters, Limit) ->
+    Count = length(All),
     with_conn(Account, fun(C) ->
         maybe
-            {ok, #{uv := UV}} ?= examine(C, Box, #{}),
-            {ok, Metas} ?= fetch_meta(C, Ranked),
+            {ok, #{uv := UV, exists := Count}} ?= examine(C, Box, #{}),
+            {ok, Eligible} ?= keyword_candidates(C, Filters, All, Ranked),
+            Take = lists:sublist(Eligible, Limit),
+            {ok, Metas} ?= fetch_meta(C, Take),
             ByUid = maps:from_list([
                 {Uid, M}
              || #{uid := Uid, flags := _, headers := _} = M <- Metas
             ]),
-            true ?= lists:sort(maps:keys(ByUid)) =:= lists:sort(Ranked),
-            {ok, UV, All} ?= inventory(C, Box, length(All)),
-            {ok, [to_hit(Account, Box, #{uv => UV}, maps:get(Uid, ByUid)) || Uid <- Ranked]}
+            true ?= lists:sort(maps:keys(ByUid)) =:= lists:sort(Take),
+            {ok, UV, All} ?= inventory(C, Box, Count),
+            Hits = [to_hit(Account, Box, #{uv => UV}, maps:get(Uid, ByUid)) || Uid <- Take],
+            case lists:all(fun(#{unread := U}) -> maps:get(unread, Filters, U) =:= U end, Hits) of
+                true -> {ok, Hits, Eligible};
+                false -> {error, unavailable_filter}
+            end
         else
+            {error, unavailable_filter} = E -> E;
             _ -> {error, changed_inventory}
         end
     end).
+
+keyword_candidates(_, Filters, _, Ranked) when map_size(Filters) =:= 0 ->
+    {ok, Ranked};
+keyword_candidates(C, Filters, All, Ranked) ->
+    Parts = criteria(Filters),
+    %% Non-ASCII search strings are synchronizing literals on this rev1 connection.
+    Command =
+        case lists:keymember(literal, 1, Parts) of
+            true -> <<"UID SEARCH CHARSET UTF-8 ">>;
+            false -> <<"UID SEARCH ">>
+        end,
+    maybe
+        {ok, Events, _} ?= mailio_mcp_imap_io:cmd(C, [Command | Parts]),
+        {ok, Uids} ?= strict_search_answer(Events, length(All)),
+        true ?= ordsets:is_subset(Uids, All),
+        Matches = maps:from_keys(Uids, true),
+        {ok, [Uid || Uid <- Ranked, is_map_key(Uid, Matches)]}
+    else
+        _ -> {error, unavailable_filter}
+    end.
 
 %% Fetch and parse
 %%====================================================================

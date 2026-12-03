@@ -25,7 +25,13 @@ Run `mail_search` with a text query and the configured account and mailbox. A fr
 
 Check `freshness.source` in the response. A value of `keyword_index` means the service ranked matches from the persisted index and fetched current metadata from IMAP. It verifies the complete UID inventory and mailbox generation before returning the results. After a delivery, expunge or generation change, live search covers the gap while the index catches up. A mailbox over the configured limit stays on live search. If the ordering or indexed inventory changes while paging, restart the query from the first page.
 
-The prototype indexes plain text queries of at most 512 bytes for one account and mailbox. Date, address, subject, attachment and unread filters, multi-account searches and POP3 use the existing live search. Keyword results still use the existing copy grouping, candidate and response limits.
+You can combine up to 512 bytes of search text with sender, recipient, subject and unread filters. For example, use the following arguments to find unread messages from a vendor that mention either invoice or payment terms.
+
+```json
+{"account_ids": ["work"], "mailbox": "INBOX", "text": "invoice payment", "from": "vendor.test", "unread": true}
+```
+
+IMAP checks the filters against the current mailbox. The service applies the candidate limit to the ranked messages that pass every filter. If a change to read flags changes the matches between pages, start again with the first page. Searches with date or attachment filters, searches across accounts and POP3 searches still use live search.
 
 In an Erlang shell, `mailio_mcp_shadow:status()` shows completion, failure and timeout counts. The most recent completed backfill reports how many messages it indexed and how many it fetched that time. A body that cannot be read can prevent full coverage.
 
