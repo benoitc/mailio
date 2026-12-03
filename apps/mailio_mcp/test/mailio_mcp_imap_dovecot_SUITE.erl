@@ -11,6 +11,7 @@
 
 -export([all/0, init_per_suite/1, end_per_suite/1, init_per_testcase/2]).
 -export([
+    persistent_keyword_index/1,
     shadow_compares_body_matches/1,
     advertises_qresync/1,
     search_and_read/1,
@@ -33,6 +34,7 @@
 
 all() ->
     [
+        persistent_keyword_index,
         shadow_compares_body_matches,
         advertises_qresync,
         search_and_read,
@@ -568,3 +570,73 @@ shadow_compares_body_matches(Config) ->
             Old
         )
     end.
+
+persistent_keyword_index(Config) ->
+    _ = seed_three(),
+    Id = <<"dovecot">>,
+    Box = <<"INBOX">>,
+    Dir = filename:join(?config(priv_dir, Config), "keyword"),
+    Settings = [
+        {data_dir, Dir},
+        {accounts, [account()]},
+        {principals, [#{id => <<"reader">>, grants => #{Id => #{role => read, identities => []}}}]},
+        {search, #{mode => imap_keyword, account => Id, mailbox => Box, batch_size => 1}}
+    ],
+    Old = [{K, application:get_env(mailio_mcp, K)} || {K, _} <- Settings],
+    ok = application:set_env([{mailio_mcp, Settings}]),
+    Args = #{<<"account_ids">> => [Id], <<"text">> => <<"invoice pay">>},
+    try
+        with_keyword_sup(fun() ->
+            #{<<"count">> := 0} = keyword_query(Args#{<<"count_only">> => true}),
+            #{completed := 0, state := idle} = mailio_mcp_shadow:status(),
+            #{<<"count">> := 0} = keyword_query(Args),
+            #{last := #{indexed := 3, fetched := 3}} = mailio_mcp_lib:wait_sample(400),
+            #{
+                <<"hits">> := [#{<<"subject">> := <<"Invoice 2026">>}],
+                <<"freshness">> := #{<<"source">> := <<"keyword_index">>}
+            } = keyword_query(Args)
+        end),
+        with_keyword_sup(fun() ->
+            #{<<"count">> := 1, <<"freshness">> := #{<<"source">> := <<"keyword_index">>}} =
+                keyword_query(Args),
+            #{completed := 0, state := idle} = mailio_mcp_shadow:status(),
+            [#{uid := Uid}] = hits(#{subject => <<"Invoice">>}),
+            [Flags] = flags_of(Uid),
+            false = lists:member(<<"\\seen">>, Flags),
+            Page = Args#{<<"text">> => <<"invoice pay lunch">>, <<"limit">> => 1},
+            #{<<"next_cursor">> := Token, <<"hits">> := [#{<<"subject">> := <<"Invoice 2026">>}]} =
+                keyword_query(Page),
+            #{<<"hits">> := [#{<<"subject">> := <<"Lunch">>}]} =
+                keyword_query(Page#{<<"cursor">> => Token}),
+            purge(Box),
+            #{<<"count">> := 0, <<"freshness">> := #{<<"source">> := <<"server">>}} = keyword_query(
+                Args
+            ),
+            #{last := #{indexed := 0}} = mailio_mcp_lib:wait_sample(400),
+            {error, cursor_query_mismatch} =
+                mailio_mcp_search:run(<<"reader">>, Page#{<<"cursor">> => Token}),
+            #{<<"count">> := 0, <<"freshness">> := #{<<"source">> := <<"keyword_index">>}} =
+                keyword_query(Args)
+        end)
+    after
+        lists:foreach(
+            fun
+                ({K, undefined}) -> application:unset_env(mailio_mcp, K);
+                ({K, {ok, V}}) -> application:set_env(mailio_mcp, K, V)
+            end,
+            Old
+        )
+    end.
+
+with_keyword_sup(Fun) ->
+    {ok, Sup} = mailio_mcp_sup:start_link(),
+    try
+        Fun()
+    after
+        unlink(Sup),
+        gen_server:stop(Sup)
+    end.
+
+keyword_query(Args) ->
+    {ok, Result} = mailio_mcp_search:run(<<"reader">>, Args),
+    Result.

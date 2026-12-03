@@ -99,6 +99,7 @@ set_option(Srv, Option, Bool) when
     Option =:= bad_validity;
     Option =:= bad_vanished;
     Option =:= meta_headers;
+    Option =:= part_one;
     Option =:= stall_section
 ->
     call(Srv, {set_option, Option, Bool}, ok).
@@ -601,7 +602,7 @@ handle_uid_fetch(Sock, Tag, Rest, #{messages := Ms} = State) ->
     end.
 
 body_uid_fails(SetBin, ItemsBin, State) ->
-    case is_body_fetch(ItemsBin) of
+    case is_body_fetch(ItemsBin) orelse is_section_fetch(ItemsBin) of
         true ->
             try set_low(SetBin) of
                 Uid -> maps:get({fail, {body, Uid}}, State, false)
@@ -640,6 +641,29 @@ handle_uid_fetch_checked(Sock, Tag, SetBin, ItemsBin, State) ->
 is_section_fetch(ItemsBin) ->
     re:run(string:uppercase(ItemsBin), <<"BODY(\\.PEEK)?\\[(TEXT|[0-9])">>) =/= nomatch.
 
+handle_uid_fetch_data(
+    Sock,
+    Tag,
+    SetBin,
+    <<"(BODY.PEEK[1]<0.", _/binary>>,
+    #{messages := Ms, {opt, part_one} := true} = State
+) ->
+    Uid = set_low(SetBin),
+    {Seq, Uid, _, _, Raw} = lists:keyfind(Uid, 2, Ms),
+    [_, Body] = binary:split(Raw, <<"\r\n\r\n">>),
+    send(Sock, [
+        <<"* ">>,
+        integer_to_binary(Seq),
+        <<" FETCH (UID ">>,
+        integer_to_binary(Uid),
+        <<" BODY[1]<0> {">>,
+        integer_to_binary(byte_size(Body)),
+        <<"}\r\n">>,
+        Body,
+        <<")\r\n">>
+    ]),
+    tagged(Sock, Tag, <<"OK UID FETCH done">>),
+    {continue, State};
 handle_uid_fetch_data(Sock, Tag, SetBin, ItemsBin, #{messages := Ms} = State) ->
     case is_body_fetch(ItemsBin) of
         true ->

@@ -28,8 +28,15 @@ run(Principal, Args) ->
         Deadline = erlang:monotonic_time(millisecond) + deadline_ms(),
         Results = parallel(Principal, Accounts, Q, Deadline),
         {Hits0, Cov, Ages} = merge(Results),
+        Order =
+            case Ages of
+                [{keyword, Revision}] -> Revision;
+                _ -> live
+            end,
+        ok ?= cursor_order(After, Order),
+        OrderQ = Q#{order => Order},
         Hits1 = [H || H <- Hits0, first_seen_ok(H, Q)],
-        Sorted = lists:sort(fun(A, B) -> sort_key(A, Q) =< sort_key(B, Q) end, Hits1),
+        Sorted = lists:sort(fun(A, B) -> sort_key(A, OrderQ) =< sort_key(B, OrderQ) end, Hits1),
         Grouped =
             case {maps:get(group_copies, Q), CountOnly} of
                 %% count_only never triggers provider fingerprint fetches;
@@ -65,7 +72,7 @@ run(Principal, Args) ->
             true ->
                 {ok, Env2};
             false ->
-                Rest = skip_to(Grouped, After, Q),
+                Rest = skip_to(Grouped, After, OrderQ),
                 Limit = mailio_mcp_budget:page_size(maps:get(limit, Q)),
                 {Page, Remaining} = take(Rest, Limit),
                 Page2 =
@@ -77,7 +84,7 @@ run(Principal, Args) ->
                 Fields = maps:get(fields, Q),
                 Out = [mailio_mcp_view:hit_out(Principal, H, Fields, Basis) || H <- Page2],
                 Keys = maps:from_list([
-                    {maps:get(<<"handle">>, O), tuple_to_list(sort_key(H, Q))}
+                    {maps:get(<<"handle">>, O), tuple_to_list(sort_key(H, OrderQ))}
                  || {O, H} <- lists:zip(Out, Page2)
                 ]),
                 KeyOf = fun(OutHit) -> maps:get(maps:get(<<"handle">>, OutHit), Keys) end,
@@ -238,10 +245,13 @@ decode_cursor(Principal, QHash, Args) ->
 
 parallel(Principal, Accounts, Q, Deadline) ->
     Self = self(),
+    PerAccount = Q#{single_account => length(Accounts) =:= 1},
     Workers = [
         begin
             Ref = make_ref(),
-            {Pid, MRef} = spawn_monitor(fun() -> Self ! {Ref, account_search(Principal, Id, Q)} end),
+            {Pid, MRef} = spawn_monitor(fun() ->
+                Self ! {Ref, account_search(Principal, Id, PerAccount)}
+            end),
             {Id, Ref, Pid, MRef}
         end
      || Id <- Accounts
@@ -325,22 +335,42 @@ account_search(Principal, Id, Q) ->
                     {ok, N} -> AQ0#{max_candidates => N};
                     error -> AQ0
                 end,
-            %% The generation is captured before the provider call: an
-            %% invalidation that lands while the search runs must not be
-            %% overwritten by this result when it comes back.
-            Epoch = mailio_mcp_cache:epoch(Id),
-            Key = {search, maps:get(mailboxes, AQ), cache_hash(AQ)},
-            case maps:get(refresh, Q) of
-                false ->
-                    case mailio_mcp_cache:get(Id, Key) of
-                        {ok, {Hits, Info}, Age} -> {ok, decorate(Hits), Info, {cache, Age}};
-                        miss -> fresh(Account, Id, Key, AQ, Epoch)
-                    end;
-                true ->
-                    fresh(Account, Id, Key, AQ, Epoch)
+            Lookup =
+                case maps:get(single_account, Q) of
+                    true ->
+                        mailio_mcp_keyword:lookup(Principal, Account, AQ, maps:get(count_only, Q));
+                    false ->
+                        live
+                end,
+            case Lookup of
+                {ok, Hits, Info, Revision} -> {ok, decorate(Hits), Info, {keyword, Revision}};
+                fallback -> checked_live_search(Principal, Account, Id, AQ);
+                live -> live_search(Account, Id, AQ, maps:get(refresh, Q))
             end;
         {error, _} = E ->
             E
+    end.
+
+checked_live_search(Principal, Account, Id, AQ) ->
+    case {mailio_mcp_authz:check(Principal, Id, read), mailio_mcp_config:account(Id)} of
+        {ok, {ok, Account}} -> live_search(Account, Id, AQ, true);
+        _ -> {error, unknown_account}
+    end.
+
+live_search(Account, Id, AQ, Refresh) ->
+    %% The generation is captured before the provider call: an
+    %% invalidation that lands while the search runs must not be
+    %% overwritten by this result when it comes back.
+    Epoch = mailio_mcp_cache:epoch(Id),
+    Key = {search, maps:get(mailboxes, AQ), cache_hash(AQ)},
+    case Refresh of
+        false ->
+            case mailio_mcp_cache:get(Id, Key) of
+                {ok, {Hits, Info}, Age} -> {ok, decorate(Hits), Info, {cache, Age}};
+                miss -> fresh(Account, Id, Key, AQ, Epoch)
+            end;
+        true ->
+            fresh(Account, Id, Key, AQ, Epoch)
     end.
 
 fresh(Account, Id, Key, AQ, Epoch) ->
@@ -424,6 +454,8 @@ coverage_out(#{account := A, status := S, reason := R}) ->
 
 freshness([]) ->
     #{<<"source">> => <<"none">>};
+freshness([{keyword, _}]) ->
+    #{<<"source">> => <<"keyword_index">>};
 freshness(Sources) ->
     Cached = [A || {cache, A} <- Sources],
     case {Cached, length(Cached) =:= length(Sources)} of
@@ -469,6 +501,13 @@ has_msgid_dupes(Hits) ->
 %% Ordering, paging
 %%====================================================================
 
+cursor_order(undefined, _) -> ok;
+cursor_order({Revision, _}, Revision) when is_binary(Revision) -> ok;
+cursor_order(After, live) when tuple_size(After) =:= 4 -> ok;
+cursor_order(_, _) -> {error, cursor_query_mismatch}.
+
+sort_key(#{keyword_rank := Rank}, #{order := Revision}) when is_binary(Revision) ->
+    {Revision, Rank};
 sort_key(H, #{basis := Basis}) ->
     T =
         case mailio_mcp_view:basis_value(Basis, H) of

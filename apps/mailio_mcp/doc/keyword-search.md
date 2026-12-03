@@ -1,0 +1,34 @@
+# Try a persistent IMAP keyword index
+
+Use this prototype to search a small IMAP mailbox by subject, addresses, attachment names and the first 4,096 bytes of decoded body text. Matches use BM25 ranking. You opt in to keeping searchable terms on disk. Live search is the default.
+
+## Choose a mailbox
+
+Add the following entry to the `mailio_mcp` section of your configuration and restart the service. Choose one configured IMAP account. Protect the service data directory and its backups as you would the mailbox. The index contains readable terms and their frequencies, including words from private messages. Use encrypted storage if your deployment requires it.
+
+```erlang
+{search, #{
+    mode => imap_keyword,
+    account => <<"work">>,
+    mailbox => <<"INBOX">>,
+    max_messages => 128,
+    batch_size => 4,
+    deadline_ms => 5000
+}}
+```
+
+The example shows the default limits. You can set the mailbox limit from 1 to 256 messages, the checkpoint interval from 1 to 32 messages and the background deadline from 1 to 30,000 milliseconds. Use a smaller checkpoint interval for slow accounts. Only one background worker can read bodies. One request at a time can search the saved index. Other requests can use live search.
+
+## Search and check coverage
+
+Run `mail_search` with a text query and the configured account and mailbox. A fresh installation serves the live response and starts a read-only backfill. Each completed batch saves its progress. A later eligible search can resume after a timeout or restart. A count-only call can use a ready index and never starts a backfill. Each checkpoint replaces the previous snapshot. If it is missing or fails the checksum on restart, the next eligible search starts rebuilding.
+
+Check `freshness.source` in the response. A value of `keyword_index` means the service ranked matches from the persisted index and fetched current metadata from IMAP. It verifies the complete UID inventory and mailbox generation before returning the results. After a delivery, expunge or generation change, live search covers the gap while the index catches up. A mailbox over the configured limit stays on live search. If the ordering or indexed inventory changes while paging, restart the query from the first page.
+
+The prototype indexes plain text queries of at most 512 bytes for one account and mailbox. Date, address, subject, attachment and unread filters, multi-account searches and POP3 use the existing live search. Keyword results still use the existing copy grouping, candidate and response limits.
+
+In an Erlang shell, `mailio_mcp_shadow:status()` shows completion, failure and timeout counts. The most recent completed backfill reports how many messages it indexed and how many it fetched that time. A body that cannot be read can prevent full coverage.
+
+## Stop the prototype
+
+Remove the setting and restart to return to live search. To erase the searchable terms, stop the service and remove the `imap-keyword` subdirectory of its data directory and any retained backups. That subdirectory contains the index snapshot and, after an interrupted write, may also contain a temporary snapshot.
