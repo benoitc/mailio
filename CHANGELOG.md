@@ -16,6 +16,8 @@
 
 #### Fixed
 
+- Building the MCP server now uses the published MCP library from Hex, so the build no longer needs a checkout of that library.
+
 - Reading a message now rejects IMAP metadata for a different message, including an unsolicited flag update (RFC 3501 section 6.4.8).
 
 - A refused IMAP metadata fetch no longer looks like an empty mailbox: the failure is reported and the account's coverage is marked partial instead of complete. The same applies to a POP3 index entry that cannot be read.
