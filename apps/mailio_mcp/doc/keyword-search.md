@@ -4,7 +4,7 @@ Use this prototype to search a small IMAP mailbox by subject, addresses, attachm
 
 ## Choose a mailbox
 
-Add the following entry to the `mailio_mcp` section of your configuration and restart the service. Choose one configured IMAP account. Protect the service data directory and its backups as you would the mailbox. The index contains readable terms and their frequencies, including words from private messages. Use encrypted storage if your deployment requires it.
+Add the following entry to the `mailio_mcp` section of your configuration and restart the service. Choose one configured IMAP account. Protect the service data directory and its backups as you would the mailbox. The index contains readable terms and their frequencies, including words from private messages. It also stores sent, received and first-seen times and attachment counts. Use encrypted storage if your deployment requires it.
 
 ```erlang
 {search, #{
@@ -25,13 +25,13 @@ Run `mail_search` with a text query and the configured account and mailbox. A fr
 
 Check `freshness.source` in the response. A value of `keyword_index` means the service ranked matches from the persisted index and fetched current metadata from IMAP. It verifies the complete UID inventory and mailbox generation before returning the results. After a delivery, expunge or generation change, live search covers the gap while the index catches up. A mailbox over the configured limit stays on live search. If the ordering or indexed inventory changes while paging, restart the query from the first page.
 
-You can combine up to 512 bytes of search text with sender, recipient, subject and unread filters. For example, use the following arguments to find unread messages from a vendor that mention either invoice or payment terms.
+You can combine up to 512 bytes of search text with sender, recipient, subject, unread, date and attachment filters. For example, use the following arguments to find unread messages from a vendor that mention either invoice or payment terms.
 
 ```json
 {"account_ids": ["work"], "mailbox": "INBOX", "text": "invoice payment", "from": "vendor.test", "unread": true}
 ```
 
-IMAP checks the filters against the current mailbox. The service applies the candidate limit to the ranked messages that pass every filter. If a change to read flags changes the matches between pages, start again with the first page. Searches with date or attachment filters, searches across accounts and POP3 searches still use live search.
+IMAP checks addresses, subjects and read flags against the current mailbox. The index checks attachment presence and the exact time window, including the start and excluding the end. Use `time_basis` to choose when the message was received, sent or first seen by the service. A backfill records the first observation if the service has never seen that message. The service applies the candidate limit to the ranked messages that pass every filter. If a change to read flags changes the matches between pages, start again with the first page. An older index rebuilds once to collect the new fields. Searches across accounts and POP3 searches still use live search.
 
 In an Erlang shell, `mailio_mcp_shadow:status()` shows completion, failure and timeout counts. The most recent completed backfill reports how many messages it indexed and how many it fetched that time. A body that cannot be read can prevent full coverage.
 

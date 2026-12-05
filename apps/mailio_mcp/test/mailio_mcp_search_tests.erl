@@ -690,6 +690,13 @@ keyword_inventory_requires_complete_current_uids_test() ->
                 #{strict_index => true}
             )
         ),
+        ok = mailio_fake_imap:set_option(Srv, omit_internaldate, true),
+        ?assertEqual(
+            {error, incomplete_metadata},
+            mailio_mcp_imap:read_message(Acc, #{mailbox => Box, uv => UV, uid => 100}, #{
+                strict_index => true
+            })
+        ),
         ?assertMatch({error, _}, mailio_mcp_imap:keyword_hits(Acc, Box, UV + 1, [100, 101], [])),
         lists:foreach(
             fun(Mode) ->
@@ -724,7 +731,7 @@ partial_keyword_backfill_resumes_and_reused_uids_get_new_terms_test() ->
         Q = #{<<"text">> => <<"first">>, <<"group_copies">> => false},
         try
             with_keyword_owner(fun() ->
-                {ok, _} = run(Q#{<<"has_attachment">> => true}),
+                {ok, _} = run(Q#{<<"count_only">> => true, <<"has_attachment">> => true}),
                 {ok, _} = run(Q#{<<"mailbox">> => <<"Archive">>}),
                 #{completed := 0, failed := 0, state := idle} = mailio_mcp_shadow:status(),
                 {ok, _} = run(Q),
@@ -750,6 +757,15 @@ partial_keyword_backfill_resumes_and_reused_uids_get_new_terms_test() ->
             File = filename:join([mailio_mcp_config:data_dir(), "imap-keyword", "index.v1"]),
             {ok, #file_info{mode = Mode}} = file:read_file_info(File),
             ?assertEqual(8#600, Mode band 8#777),
+            {ok, <<"MKI2", _:32/binary, Bin/binary>>} = file:read_file(File),
+            {Scope, UV, Docs, Ix} = binary_to_term(Bin, [safe]),
+            %% Reopen a valid checkpoint from the UID-only prototype.
+            Old = term_to_binary({Scope, UV, lists:sort(maps:keys(Docs)), Ix}),
+            ok = file:write_file(File, [<<"MKI1">>, crypto:hash(sha256, Old), Old]),
+            with_keyword_owner(fun() ->
+                {ok, #{<<"freshness">> := #{<<"source">> := <<"server">>}}} = run(Q),
+                #{last := #{fetched := 2}} = await_shadow(completed, 120)
+            end),
             ok = file:write_file(File, <<"damaged checkpoint">>),
             with_keyword_owner(fun() ->
                 {ok, #{<<"freshness">> := #{<<"source">> := <<"server">>}}} = run(Q),

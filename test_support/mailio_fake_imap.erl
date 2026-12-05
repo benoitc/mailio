@@ -99,6 +99,7 @@ set_option(Srv, Option, Bool) when
     Option =:= bad_validity;
     Option =:= bad_vanished;
     Option =:= meta_headers;
+    Option =:= omit_internaldate;
     Option =:= part_one;
     Option =:= stall_section
 ->
@@ -736,10 +737,17 @@ send_meta(Sock, {Seq, Uid, Flags, _MS, Raw}, State) ->
     UidB = integer_to_binary(Uid),
     Size = integer_to_binary(byte_size(Raw)),
     FlagsB = lists:join(<<" ">>, Flags),
+    InternalDate =
+        case maps:get({opt, omit_internaldate}, State, false) of
+            true -> <<>>;
+            false -> <<" INTERNALDATE \"02-Jun-2025 09:00:00 +0000\"">>
+        end,
     send(Sock, [
         <<"* ", SeqB/binary, " FETCH (UID ", UidB/binary, " FLAGS (">>,
         FlagsB,
-        <<") INTERNALDATE \"02-Jun-2025 09:00:00 +0000\" RFC822.SIZE ">>,
+        <<")">>,
+        InternalDate,
+        <<" RFC822.SIZE ">>,
         Size,
         meta_headers(Raw, State),
         <<")\r\n">>

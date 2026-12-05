@@ -38,12 +38,12 @@ IMAP commands are the ones the adapter sends; the login and logout around them a
 | Drafts, reply headers, sender identity | yes | yes | Drafts are kept locally; they are not written to the server Drafts folder |
 | Sent copy in the Sent folder | no | no | Deferred; most SMTP servers do not save one |
 | Time windows with an IANA zone (DST days) | yes | yes | Start inclusive, end exclusive; `received_at`, `sent_at`, `first_seen_at` |
-| `first_seen_at` time basis | yes | no | |
+| `first_seen_at` time basis | yes | yes | Dovecot checks an earlier live observation across an index rebuild and service restart. |
 | Several accounts, per-account permissions | yes | yes | Handles, cursors and attachment links are bound to the caller |
 | Copy grouping across accounts | yes | yes | Only when a content fingerprint confirms it; Message-ID is a hint |
 | Cursor paging, count only, freshness, forced refresh | yes | yes | |
 | Partial coverage when a candidate cap is reached | yes | no | Reported as `partial`. A failed IMAP metadata fetch, an unreadable POP3 index entry, or POP3 messages outside the index batch also mark the account partial instead of looking empty |
-| [Persistent IMAP keyword search](keyword-search.md) | yes | yes | Dovecot covers live fallback, ranked pages, restart, expunge, sender, recipient, subject and unread filters, and paging after a flag change. A scripted server covers incomplete listings and mismatched body responses. |
+| [Persistent IMAP keyword search](keyword-search.md) | yes | yes | Dovecot covers live fallback, ranked pages, restart, expunge, sender, recipient, subject, unread, date and attachment filters, and paging after a flag change. A scripted server covers incomplete listings and mismatched body responses. |
 | [Opt-in BM25 comparison](shadow-search.md) | yes | yes | Dovecot checks overlap on a body match and preserves the unread flag. GreenMail checks a body-only POP3 match absent from the live response. The scripted server covers account selection, exclusions, sample limits and worker timeout. |
 | Query-centered excerpts | yes | partly | With `excerpt`, the IMAP excerpt is centered on the searched text when the body can be fetched read-only; otherwise it starts at the beginning. The centering is unit tested; the fetch path is not covered by a server test |
 | One time limit per search request | yes | yes | Account lookups, fingerprint fetches and excerpt fetching share `search_deadline_ms`; tested with servers that never answer, with a server that answers search but stalls body fetches, and with an excerpt fetch cut off after starting |

@@ -19,7 +19,7 @@
     excerpts/3
 ]).
 -export([parse_bodystructure/1, is_attachment/1, body_part/1]).
--export([center_excerpt/2, keyword_inventory/3, keyword_hits/5, keyword_hits/7]).
+-export([local_match/2, center_excerpt/2, keyword_inventory/3, keyword_hits/5, keyword_hits/7]).
 
 -define(HDR_FIELDS, <<"FROM TO CC REPLY-TO SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES">>).
 -define(FETCH_META,
@@ -686,7 +686,9 @@ read_message(Account, #{mailbox := Box, uv := UV, uid := Uid}, Opts) ->
                             {false, _} ->
                                 {ok, Hit};
                             {true, true} when
-                                not is_map_key(headers, M); not is_map_key(parts, M)
+                                not is_map_key(headers, M);
+                                not is_map_key(parts, M);
+                                not is_map_key(received_at, M)
                             ->
                                 {error, incomplete_metadata};
                             {true, _} ->
