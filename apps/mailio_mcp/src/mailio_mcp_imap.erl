@@ -19,7 +19,7 @@
     excerpts/3
 ]).
 -export([parse_bodystructure/1, is_attachment/1, body_part/1]).
--export([center_excerpt/2]).
+-export([center_excerpt/2, keyword_inventory/3, keyword_hits/5, keyword_hits/7]).
 
 -define(HDR_FIELDS, <<"FROM TO CC REPLY-TO SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES">>).
 -define(FETCH_META,
@@ -317,15 +317,17 @@ att_ok(Hit, Q) ->
         Want -> (maps:get(attachment_count, Hit, 0) > 0) =:= Want
     end.
 
-examine(C, Box) ->
+examine(C, Box) -> examine(C, Box, #{uv => 0, uidnext => 0, exists => 0}).
+
+examine(C, Box, Defaults) ->
     Raw = mailio_mcp_imap_io:utf7_encode(Box),
     case mailio_mcp_imap_io:cmd(C, [<<"EXAMINE ">>, mailio_mcp_imap_io:quote(Raw)]) of
-        {ok, U, _} -> {ok, parse_select(U)};
+        {ok, U, _} -> {ok, parse_select(U, Defaults)};
         {no, _} -> {error, mailbox_not_found};
         Other -> cmd_error(Other)
     end.
 
-parse_select(Events) ->
+parse_select(Events, Defaults) ->
     lists:foldl(
         fun
             ({status_resp, ok, {<<"UIDVALIDITY">>, [{number, N}]}, _}, Acc) -> Acc#{uv => N};
@@ -334,11 +336,103 @@ parse_select(Events) ->
             ({exists, N}, Acc) -> Acc#{exists => N};
             (_, Acc) -> Acc
         end,
-        #{uv => 0, uidnext => 0, exists => 0},
+        Defaults,
         Events
     ).
 
 %%====================================================================
+%% Index reads require an explicit UIDVALIDITY and EXISTS, even for an empty mailbox.
+keyword_inventory(Account, Box, Max) ->
+    with_conn(Account, fun(C) -> inventory(C, Box, Max) end).
+
+inventory(C, Box, Max) ->
+    case examine(C, Box, #{}) of
+        {ok, #{uv := UV, exists := Count}} when UV > 0, Count >= 0, Count =< Max ->
+            case mailio_mcp_imap_io:cmd(C, [<<"UID SEARCH ALL">>]) of
+                {ok, Events, _} -> inventory_answer(Events, UV, Count);
+                _ -> {error, incomplete_inventory}
+            end;
+        _ ->
+            {error, unavailable_inventory}
+    end.
+
+inventory_answer(Events, UV, Count) ->
+    case strict_search_answer(Events, Count) of
+        {ok, Uids} when length(Uids) =:= Count -> {ok, UV, Uids};
+        _ -> {error, incomplete_inventory}
+    end.
+
+strict_search_answer(Events, Max) ->
+    Answers = [Uids || {search, Uids} <- Events],
+    Invalid = [
+        bad
+     || {other, Line} <- Events,
+        is_binary(Line),
+        re:run(Line, <<"^SEARCH(?: |$)">>, [caseless, {capture, none}]) =:= match
+    ],
+    case {Invalid, Answers} of
+        {[], [Ids]} when length(Ids) =< Max ->
+            Uids = lists:usort(Ids),
+            case length(Uids) =:= length(Ids) of
+                true -> {ok, Uids};
+                false -> {error, incomplete_inventory}
+            end;
+        _ ->
+            {error, incomplete_inventory}
+    end.
+
+%% Hydrate only current UIDs and recheck the complete inventory after FETCH.
+keyword_hits(Account, Box, UV, All, Ranked) ->
+    case keyword_hits(Account, Box, UV, All, Ranked, #{}, length(Ranked)) of
+        {ok, Hits, _} -> {ok, Hits};
+        Error -> Error
+    end.
+
+keyword_hits(Account, Box, UV, All, Ranked, Filters, Limit) ->
+    Count = length(All),
+    with_conn(Account, fun(C) ->
+        maybe
+            {ok, #{uv := UV, exists := Count}} ?= examine(C, Box, #{}),
+            {ok, Eligible} ?= keyword_candidates(C, Filters, All, Ranked),
+            Take = lists:sublist(Eligible, Limit),
+            {ok, Metas} ?= fetch_meta(C, Take),
+            ByUid = maps:from_list([
+                {Uid, M}
+             || #{uid := Uid, flags := _, headers := _} = M <- Metas
+            ]),
+            true ?= lists:sort(maps:keys(ByUid)) =:= lists:sort(Take),
+            {ok, UV, All} ?= inventory(C, Box, Count),
+            Hits = [to_hit(Account, Box, #{uv => UV}, maps:get(Uid, ByUid)) || Uid <- Take],
+            case lists:all(fun(#{unread := U}) -> maps:get(unread, Filters, U) =:= U end, Hits) of
+                true -> {ok, Hits, Eligible};
+                false -> {error, unavailable_filter}
+            end
+        else
+            {error, unavailable_filter} = E -> E;
+            _ -> {error, changed_inventory}
+        end
+    end).
+
+keyword_candidates(_, Filters, _, Ranked) when map_size(Filters) =:= 0 ->
+    {ok, Ranked};
+keyword_candidates(C, Filters, All, Ranked) ->
+    Parts = criteria(Filters),
+    %% Non-ASCII search strings are synchronizing literals on this rev1 connection.
+    Command =
+        case lists:keymember(literal, 1, Parts) of
+            true -> <<"UID SEARCH CHARSET UTF-8 ">>;
+            false -> <<"UID SEARCH ">>
+        end,
+    maybe
+        {ok, Events, _} ?= mailio_mcp_imap_io:cmd(C, [Command | Parts]),
+        {ok, Uids} ?= strict_search_answer(Events, length(All)),
+        true ?= ordsets:is_subset(Uids, All),
+        Matches = maps:from_keys(Uids, true),
+        {ok, [Uid || Uid <- Ranked, is_map_key(Uid, Matches)]}
+    else
+        _ -> {error, unavailable_filter}
+    end.
+
 %% Fetch and parse
 %%====================================================================
 
@@ -586,11 +680,17 @@ read_message(Account, #{mailbox := Box, uv := UV, uid := Uid}, Opts) ->
         case examine(C, Box) of
             {ok, #{uv := UV} = Sel} ->
                 case fetch_meta(C, [Uid]) of
-                    {ok, [M]} when is_map_key(uid, M) ->
+                    {ok, [#{uid := Uid} = M]} ->
                         Hit = to_hit(Account, Box, Sel, M),
-                        case maps:get(text, Opts, true) of
-                            false -> {ok, Hit};
-                            true -> add_text(C, Hit, Opts)
+                        case {maps:get(text, Opts, true), maps:get(strict_index, Opts, false)} of
+                            {false, _} ->
+                                {ok, Hit};
+                            {true, true} when
+                                not is_map_key(headers, M); not is_map_key(parts, M)
+                            ->
+                                {error, incomplete_metadata};
+                            {true, _} ->
+                                add_text(C, Hit, Opts)
                         end;
                     _ ->
                         {error, message_gone}
@@ -618,7 +718,7 @@ add_text(C, #{uid := Uid, parts := Parts} = Hit, Opts) ->
             {ok, Hit#{text => <<>>, text_next => undefined, text_total => 0}};
         #{id := PartId, type := Type, encoding := Enc} = P ->
             Max = mailio_mcp_config:limit(max_text_fetch, 262144),
-            case fetch_section(C, Uid, PartId, Max) of
+            case fetch_section(C, Uid, PartId, Max, maps:get(strict_index, Opts, false)) of
                 {ok, Raw} ->
                     Text0 = mailio_mcp_mime:decode_body(
                         Raw, Enc, maps:get(charset, P, undefined)
@@ -650,7 +750,9 @@ add_text(C, #{uid := Uid, parts := Parts} = Hit, Opts) ->
             end
     end.
 
-fetch_section(C, Uid, PartId, Max) ->
+fetch_section(C, Uid, PartId, Max) -> fetch_section(C, Uid, PartId, Max, false).
+
+fetch_section(C, Uid, PartId, Max, Strict) ->
     Cmd = [
         <<"UID FETCH ">>,
         integer_to_binary(Uid),
@@ -661,6 +763,22 @@ fetch_section(C, Uid, PartId, Max) ->
         <<">)">>
     ],
     case mailio_mcp_imap_io:cmd(C, Cmd) of
+        {ok, U, _} when Strict ->
+            Section = <<"BODY[", PartId/binary, "]<0>">>,
+            case
+                [
+                    Data
+                 || {fetch, _, Items} <- U,
+                    proplists:get_value(uid, Items) =:= Uid,
+                    {Key, Data} <- Items,
+                    Key =:= Section,
+                    is_binary(Data),
+                    byte_size(Data) =< Max
+                ]
+            of
+                [Data] -> {ok, Data};
+                _ -> {error, incomplete_section}
+            end;
         {ok, U, _} ->
             case [fetch_map(Items) || {fetch, _Seq, Items} <- U] of
                 [M | _] ->
@@ -1077,7 +1195,15 @@ qresync_changes(C, Account, Box, #{uv := UV, modseq := ModSeq, flags := Old} = P
             ],
             case mailio_mcp_imap_io:cmd(C, Cmd) of
                 {ok, Events, _} ->
-                    qresync_result(C, Account, Box, Prev, Old, parse_select(Events), Events);
+                    qresync_result(
+                        C,
+                        Account,
+                        Box,
+                        Prev,
+                        Old,
+                        parse_select(Events, #{uv => 0, uidnext => 0, exists => 0}),
+                        Events
+                    );
                 _ ->
                     fallback
             end;

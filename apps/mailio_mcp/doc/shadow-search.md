@@ -1,8 +1,10 @@
 # Compare keyword search with BM25
 
-Use this trial to see which messages live search and BM25 both find in a small mailbox sample. You can try it on an account whose owner permits extra read-only access. The caller still receives the live search response, including its usual ordering, copy grouping and cursor.
+Use this trial to see which messages live search and BM25 both find in a small mailbox sample. You can try it on an account whose owner permits background message reads. The caller still receives the live search response, including its usual ordering, copy grouping and cursor.
 
 ## Enable the trial
+
+Choose an IMAP account if you need to preserve unread flags. A POP3 server can mark every sampled message as read when it serves the body, even if the message does not match your query. This happened on GreenMail 2.1.3. [Trial results](../../../docs/review/2026-12-02-bm25-shadow-trial.md)
 
 Add this setting to the mailio_mcp section of your configuration and restart the MCP service. Replace the account ID with one you have configured.
 

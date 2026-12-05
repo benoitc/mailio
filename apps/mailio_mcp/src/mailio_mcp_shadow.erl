@@ -5,7 +5,7 @@
 -module(mailio_mcp_shadow).
 -behaviour(gen_server).
 
--export([start_link/0, offer/7, status/0]).
+-export([start_link/0, offer/7, status/0, document/1, request_build/3]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 start_link() -> gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
@@ -51,6 +51,17 @@ slot(Id) ->
         error:badarg -> []
     end.
 
+%% The same one-shot slot bounds persistent backfills.
+request_build(P, Id, Box) ->
+    Key = {build, Id, Box},
+    case ets:lookup(?MODULE, Key) of
+        [{Key, Alias}] ->
+            _ = Alias ! {build, Alias, P},
+            ok;
+        [] ->
+            ok
+    end.
+
 %% Only counts and elapsed time are retained between samples.
 status() ->
     try
@@ -61,22 +72,32 @@ status() ->
 
 init([]) ->
     case application:get_env(mailio_mcp, search, #{}) of
+        #{mode := imap_keyword, account := Id, mailbox := Box} = Config when
+            is_binary(Id), is_binary(Box), byte_size(Box) > 0, byte_size(Box) =< 1024
+        ->
+            Max = maps:get(max_messages, Config, 128),
+            Batch = maps:get(batch_size, Config, 4),
+            Ms = maps:get(deadline_ms, Config, 5000),
+            case
+                valid([Id], Batch, Ms) andalso is_integer(Max) andalso Max >= 1 andalso Max =< 256
+            of
+                true ->
+                    S = init_worker([Id], Batch, Ms),
+                    true = ets:insert(?MODULE, {{keyword, Id, Box}, Max}),
+                    {ok, ready(S#{slot => {build, Id, Box}, max => Max})};
+                false ->
+                    {stop, invalid_keyword_config}
+            end;
+        #{mode := imap_keyword} ->
+            {stop, invalid_keyword_config};
         #{mode := shadow, accounts := Ids} = Config when is_list(Ids), Ids =/= [] ->
             N = maps:get(sample_size, Config, 16),
             Ms = maps:get(deadline_ms, Config, 5000),
             case valid(Ids, N, Ms) of
                 true ->
-                    process_flag(trap_exit, true),
-                    _ = ets:new(?MODULE, [named_table, protected, {read_concurrency, true}]),
+                    S = init_worker(Ids, N, Ms),
                     true = ets:insert(?MODULE, [{{account, Id}} || Id <- Ids]),
-                    Counts = #{completed => 0, failed => 0, timed_out => 0},
-                    {ok,
-                        ready(#{
-                            accounts => maps:from_keys(Ids, true),
-                            size => N,
-                            timeout => Ms,
-                            stats => Counts
-                        })};
+                    {ok, ready(S#{slot => slot})};
                 false ->
                     {stop, invalid_shadow_config}
             end;
@@ -86,14 +107,24 @@ init([]) ->
             ignore
     end.
 
+init_worker(Ids, N, Ms) ->
+    process_flag(trap_exit, true),
+    _ = ets:new(?MODULE, [named_table, protected, {read_concurrency, true}]),
+    #{
+        accounts => maps:from_keys(Ids, true),
+        size => N,
+        timeout => Ms,
+        stats => #{completed => 0, failed => 0, timed_out => 0}
+    }.
+
 valid(Ids, N, Ms) ->
     is_integer(N) andalso N >= 1 andalso N =< 32 andalso
         is_integer(Ms) andalso Ms >= 1 andalso Ms =< 30000 andalso
         lists:all(fun is_binary/1, Ids).
 
-ready(#{stats := Stats} = S) ->
+ready(#{stats := Stats, slot := Key} = S) ->
     Alias = erlang:alias([reply]),
-    true = ets:insert(?MODULE, [{slot, Alias}, {status, Stats#{state => idle}}]),
+    true = ets:insert(?MODULE, [{Key, Alias}, {status, Stats#{state => idle}}]),
     (maps:without([worker, timer, expired, outcome], S))#{alias => Alias}.
 
 handle_call(_, _, S) -> {reply, {error, unsupported}, S}.
@@ -101,25 +132,13 @@ handle_cast(_, S) -> {noreply, S}.
 
 handle_info(
     {sample, Alias, P, Id, Box, T, K, Live},
-    #{alias := Alias, size := N, timeout := Ms, stats := Stats, accounts := Accounts} = S
-) when
-    is_map_key(Id, Accounts)
-->
-    true = ets:delete(?MODULE, slot),
-    true = ets:insert(?MODULE, {status, Stats#{state => running}}),
-    Owner = self(),
-    Worker = spawn_link(fun() ->
-        process_flag(sensitive, true),
-        Outcome =
-            try
-                compare(P, Id, Box, T, K, Live, N)
-            catch
-                _:_ -> failed
-            end,
-        Owner ! {finished, self(), Outcome}
-    end),
-    Timer = erlang:start_timer(Ms, self(), Worker),
-    {noreply, (maps:remove(alias, S))#{worker => Worker, timer => Timer, expired => false}};
+    #{alias := Alias, slot := slot, size := N, accounts := Accounts} = S
+) when is_map_key(Id, Accounts) ->
+    start_work(fun() -> compare(P, Id, Box, T, K, Live, N) end, S);
+handle_info(
+    {build, Alias, P}, #{alias := Alias, slot := {build, Id, Box}, max := Max, size := N} = S
+) ->
+    start_work(fun() -> mailio_mcp_keyword:backfill(P, Id, Box, Max, N) end, S);
 handle_info({finished, Worker, Outcome}, #{worker := Worker} = S) ->
     {noreply, S#{outcome => Outcome}};
 handle_info({timeout, Timer, Worker}, #{timer := Timer, worker := Worker} = S) ->
@@ -134,6 +153,23 @@ handle_info(
     {noreply, ready(S#{stats => Counts})};
 handle_info(_, S) ->
     {noreply, S}.
+
+start_work(Fun, #{slot := Key, timeout := Ms, stats := Stats} = S) ->
+    true = ets:delete(?MODULE, Key),
+    true = ets:insert(?MODULE, {status, Stats#{state => running}}),
+    Owner = self(),
+    Worker = spawn_link(fun() ->
+        process_flag(sensitive, true),
+        Outcome =
+            try
+                Fun()
+            catch
+                _:_ -> failed
+            end,
+        Owner ! {finished, self(), Outcome}
+    end),
+    Timer = erlang:start_timer(Ms, self(), Worker),
+    {noreply, (maps:remove(alias, S))#{worker => Worker, timer => Timer, expired => false}}.
 
 record(true, _, _, Stats) ->
     maps:update_with(timed_out, fun incr/1, Stats);

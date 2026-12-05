@@ -7,6 +7,7 @@
 %%% account of a request. The POP3 index scan is tested against the store.
 -module(mailio_mcp_search_tests).
 -include_lib("eunit/include/eunit.hrl").
+-include_lib("kernel/include/file.hrl").
 
 imap_account(Id, Port) ->
     #{
@@ -656,3 +657,118 @@ await_shadow(Key, N) ->
             timer:sleep(20),
             await_shadow(Key, N - 1)
     end.
+
+a_read_rejects_metadata_for_another_uid_test() ->
+    with(fun(Srv, Acc) ->
+        Box = <<"INBOX">>,
+        %% The requested UID is absent. Only an unsolicited FETCH is returned.
+        {ok, [#{uv := UV} | _], _} = mailio_mcp_imap:search(Acc, #{mailboxes => [Box]}),
+        ok = mailio_fake_imap:inject(Srv, [<<"* 1 FETCH (UID 100 FLAGS ())">>]),
+        ?assertEqual(
+            {error, message_gone},
+            mailio_mcp_imap:read_message(
+                Acc,
+                #{mailbox => Box, uv => UV, uid => 999},
+                #{text => false}
+            )
+        )
+    end).
+
+keyword_inventory_requires_complete_current_uids_test() ->
+    with(fun(Srv, Acc) ->
+        Box = <<"INBOX">>,
+        {ok, UV, [100, 101]} = mailio_mcp_imap:keyword_inventory(Acc, Box, 2),
+        ?assertMatch({error, _}, mailio_mcp_imap:keyword_inventory(Acc, Box, 1)),
+        %% The fake answers numbered section requests with metadata from the same
+        %% UID. A checkpoint must not treat that answer as an empty body.
+        ok = mailio_fake_imap:set_option(Srv, meta_headers, true),
+        ?assertMatch(
+            {error, incomplete_section},
+            mailio_mcp_imap:read_message(
+                Acc,
+                #{mailbox => Box, uv => UV, uid => 100},
+                #{strict_index => true}
+            )
+        ),
+        ?assertMatch({error, _}, mailio_mcp_imap:keyword_hits(Acc, Box, UV + 1, [100, 101], [])),
+        lists:foreach(
+            fun(Mode) ->
+                ok = mailio_fake_imap:set_search(Srv, Mode),
+                ?assertEqual(
+                    {error, unavailable_filter},
+                    mailio_mcp_imap:keyword_hits(
+                        Acc, Box, UV, [100, 101], [100], #{subject => <<"first">>}, 1
+                    )
+                )
+            end,
+            [none, junk, outside]
+        ),
+        lists:foreach(
+            fun(Mode) ->
+                ok = mailio_fake_imap:set_search(Srv, Mode),
+                ?assertMatch({error, _}, mailio_mcp_imap:keyword_inventory(Acc, Box, 2))
+            end,
+            [none, empty, junk, outside]
+        )
+    end).
+
+partial_keyword_backfill_resumes_and_reused_uids_get_new_terms_test() ->
+    with(fun(Srv, _) ->
+        ok = mailio_fake_imap:set_option(Srv, meta_headers, true),
+        ok = mailio_fake_imap:set_option(Srv, part_one, true),
+        ok = mailio_fake_imap:set_failure(Srv, {body, 101}, true),
+        Cfg = #{
+            mode => imap_keyword, account => <<"fake">>, mailbox => <<"INBOX">>, batch_size => 1
+        },
+        ok = application:set_env(mailio_mcp, search, Cfg),
+        Q = #{<<"text">> => <<"first">>, <<"group_copies">> => false},
+        try
+            with_keyword_owner(fun() ->
+                {ok, _} = run(Q#{<<"has_attachment">> => true}),
+                {ok, _} = run(Q#{<<"mailbox">> => <<"Archive">>}),
+                #{completed := 0, failed := 0, state := idle} = mailio_mcp_shadow:status(),
+                {ok, _} = run(Q),
+                #{failed := 1} = await_shadow(failed, 120),
+                ?assertEqual(1, body_reads(Srv, 100))
+            end),
+            ok = mailio_fake_imap:set_failure(Srv, {body, 101}, false),
+            with_keyword_owner(fun() ->
+                {ok, _} = run(Q),
+                #{last := #{fetched := 1, indexed := 2}} = await_shadow(completed, 120),
+                ?assertEqual(1, body_reads(Srv, 100)),
+                {ok, #{<<"count">> := 1, <<"freshness">> := #{<<"source">> := <<"keyword_index">>}}} = run(
+                    Q
+                )
+            end),
+            ok = mailio_fake_imap:new_validity(Srv, [<<"Replacement">>, <<"Different">>]),
+            with_keyword_owner(fun() ->
+                {ok, #{<<"freshness">> := #{<<"source">> := <<"server">>}}} = run(Q),
+                #{last := #{fetched := 2, indexed := 2}} = await_shadow(completed, 120),
+                {ok, #{<<"count">> := 0}} = run(Q),
+                {ok, #{<<"count">> := 1}} = run(Q#{<<"text">> => <<"replacement">>})
+            end),
+            File = filename:join([mailio_mcp_config:data_dir(), "imap-keyword", "index.v1"]),
+            {ok, #file_info{mode = Mode}} = file:read_file_info(File),
+            ?assertEqual(8#600, Mode band 8#777),
+            ok = file:write_file(File, <<"damaged checkpoint">>),
+            with_keyword_owner(fun() ->
+                {ok, #{<<"freshness">> := #{<<"source">> := <<"server">>}}} = run(Q),
+                #{last := #{fetched := 2}} = await_shadow(completed, 120),
+                {ok, #{<<"count">> := 1}} = run(Q#{<<"text">> => <<"replacement">>})
+            end)
+        after
+            application:unset_env(mailio_mcp, search)
+        end
+    end).
+
+with_keyword_owner(Fun) ->
+    {ok, Owner} = mailio_mcp_shadow:start_link(),
+    try
+        Fun()
+    after
+        gen_server:stop(Owner)
+    end.
+
+body_reads(Srv, Uid) ->
+    Needle = <<"UID FETCH ", (integer_to_binary(Uid))/binary, " (BODY.PEEK[1]">>,
+    length([C || C <- mailio_fake_imap:commands(Srv), binary:match(C, Needle) =/= nomatch]).

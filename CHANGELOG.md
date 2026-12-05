@@ -6,6 +6,8 @@
 
 #### Added
 
+- You can enable ranked keyword search for one IMAP mailbox. You can narrow ranked results by sender, recipient, subject and read status before the result limit applies. Indexing resumes from saved progress, and live search remains available while it catches up.
+
 - You can compare live keyword searches with BM25 on a small read-only mailbox sample. You choose the accounts. Search results still come from the mail server.
 
 #### Changed
@@ -13,6 +15,10 @@
 - A `count_only` search no longer fetches message fingerprints for copy grouping. It counts occurrences, and when two or more hits share a Message-ID the count is reported as approximate, because a grouped search may merge copies.
 
 #### Fixed
+
+- Building the MCP server now uses the published MCP library from Hex, so the build no longer needs a checkout of that library.
+
+- Reading a message now rejects IMAP metadata for a different message, including an unsolicited flag update (RFC 3501 section 6.4.8).
 
 - A refused IMAP metadata fetch no longer looks like an empty mailbox: the failure is reported and the account's coverage is marked partial instead of complete. The same applies to a POP3 index entry that cannot be read.
 - A refused IMAP metadata fetch while reporting changes is now an error instead of a crash, on the QRESYNC path and the full comparison. The previous checkpoint stays usable, so a retry reports the delivery. The thread reader reports the same failure as an error instead of crashing.
