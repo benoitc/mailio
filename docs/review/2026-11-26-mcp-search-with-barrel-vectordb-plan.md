@@ -730,6 +730,8 @@ You can now compare live search with a bounded in-memory BM25 sample on selected
 
 The single-mailbox IMAP prototype serves BM25 results after checking the inventory and generation. It checkpoints background reads and uses live search during a rebuild. Sender, recipient, subject and read status now narrow ranked results before the candidate limit. Date windows and attachment presence use saved metadata before the candidate limit. Dovecot checks agreement with live filtering at that limit. [Try the prototype](../../apps/mailio_mcp/doc/keyword-search.md)
 
+Ranked hits can now show a matched keyword from metadata or decoded body text. The Dovecot suite compares live and indexed filter results on the INBOX corpus, checks the HTML and multilingual judgments, and pages through 24 extra excerpt-bearing hits within the 20-hit and 8 KiB limits. Synonym and misspelling judgments remain for the later relevance work.
+
 Deliver:
 
 - normalized query plans;

@@ -12,6 +12,7 @@
 -export([all/0, init_per_suite/1, end_per_suite/1, init_per_testcase/2]).
 -export([
     persistent_keyword_index/1,
+    keyword_snippets_and_coverage/1,
     shadow_compares_body_matches/1,
     advertises_qresync/1,
     search_and_read/1,
@@ -35,6 +36,7 @@
 all() ->
     [
         persistent_keyword_index,
+        keyword_snippets_and_coverage,
         shadow_compares_body_matches,
         advertises_qresync,
         search_and_read,
@@ -576,17 +578,8 @@ persistent_keyword_index(Config) ->
     _ = seed_three(),
     Id = <<"dovecot">>,
     Box = <<"INBOX">>,
-    Dir = filename:join(?config(priv_dir, Config), "keyword"),
-    Settings = [
-        {data_dir, Dir},
-        {accounts, [account()]},
-        {principals, [#{id => <<"reader">>, grants => #{Id => #{role => read, identities => []}}}]},
-        {search, #{mode => imap_keyword, account => Id, mailbox => Box, batch_size => 1}}
-    ],
-    Old = [{K, application:get_env(mailio_mcp, K)} || {K, _} <- Settings],
-    ok = application:set_env([{mailio_mcp, Settings}]),
     Args = #{<<"account_ids">> => [Id], <<"text">> => <<"invoice pay">>},
-    try
+    with_keyword_config(Config, "keyword", fun() ->
         FirstCutoff = with_keyword_sup(fun() ->
             #{<<"count">> := 1} = keyword_query(#{<<"subject">> => <<"Lunch">>}),
             [#{uv := Generation, uid := LunchUid}] = hits(#{subject => <<"Lunch">>}),
@@ -615,6 +608,10 @@ persistent_keyword_index(Config) ->
                 keyword_query(Page),
             #{<<"hits">> := [#{<<"subject">> := <<"Lunch">>}]} =
                 keyword_query(Page#{<<"cursor">> => Token}),
+            #{<<"hits">> := [#{<<"excerpt">> := <<"inv.pdf">>, <<"excerpt_untrusted">> := true}]} =
+                keyword_query(Args#{
+                    <<"text">> => <<"unrelated/PDF">>, <<"fields">> => [<<"excerpt">>]
+                }),
             filtered_keyword_queries(Args, Uid, FirstCutoff),
             purge(Box),
             #{<<"count">> := 0, <<"freshness">> := #{<<"source">> := <<"server">>}} = keyword_query(
@@ -626,6 +623,28 @@ persistent_keyword_index(Config) ->
             #{<<"count">> := 0, <<"freshness">> := #{<<"source">> := <<"keyword_index">>}} =
                 keyword_query(Args)
         end)
+    end).
+
+with_keyword_config(Config, Name, Fun) ->
+    Id = <<"dovecot">>,
+    Box = <<"INBOX">>,
+    Dir = filename:join(?config(priv_dir, Config), Name),
+    Settings = [
+        {data_dir, Dir},
+        {accounts, [account()]},
+        {principals, [#{id => <<"reader">>, grants => #{Id => #{role => read, identities => []}}}]},
+        {search, #{
+            mode => imap_keyword,
+            account => Id,
+            mailbox => Box,
+            batch_size => 1,
+            deadline_ms => 30000
+        }}
+    ],
+    Old = [{K, application:get_env(mailio_mcp, K)} || {K, _} <- Settings],
+    ok = application:set_env([{mailio_mcp, Settings}]),
+    try
+        Fun()
     after
         lists:foreach(
             fun
@@ -717,6 +736,175 @@ keyword_metadata_filters(Args, FirstCutoff) ->
         end,
         Cases
     ).
+
+%% Compare the public search results on the checked-in mail corpus. Extra
+%% messages exercise the page and byte limits beyond the small judged set.
+keyword_snippets_and_coverage(Config) ->
+    Dir = filename:dirname(code:which(?MODULE)),
+    {ok, Terms} = file:consult(filename:join([Dir, "fixtures", "mail_search_corpus.terms"])),
+    Inbox = [{Id, M} || {message, Id, #{mailbox := <<"INBOX">>} = M} <- Terms],
+    lists:foreach(
+        fun({_Id, M}) ->
+            Flags = iolist_to_binary(lists:join(<<" ">>, maps:get(flags, M, []))),
+            append(<<"INBOX">>, Flags, <<"10-Mar-2026 10:00:00 +0000">>, corpus_message(M))
+        end,
+        Inbox
+    ),
+    lists:foreach(
+        fun(N) ->
+            Subject = iolist_to_binary([
+                binary:copy(<<"箱"/utf8>>, 100), <<" receipt ">>, integer_to_binary(N)
+            ]),
+            Body =
+                case N of
+                    1 ->
+                        iolist_to_binary([
+                            binary:copy(<<"partialtokenized words.\r\n">>, 90), <<"real token.">>
+                        ]);
+                    _ ->
+                        <<"body">>
+                end,
+            append(
+                <<"INBOX">>,
+                <<>>,
+                <<"12-Mar-2026 10:00:00 +0000">>,
+                msg(#{
+                    from => <<"pages@size.test">>,
+                    to => <<"pages@size.test">>,
+                    subject => Subject,
+                    body => Body
+                })
+            )
+        end,
+        lists:seq(1, 24)
+    ),
+    with_keyword_config(Config, "keyword-corpus", fun() ->
+        with_keyword_sup(fun() ->
+            #{<<"freshness">> := #{<<"source">> := <<"server">>}} = keyword_query(#{
+                <<"text">> => <<"coats">>
+            }),
+            Total = length(Inbox) + 24,
+            #{last := #{indexed := Total}} = mailio_mcp_lib:wait_sample(1500),
+            lists:foreach(
+                fun({judgment, Case, Query, [Id]}) ->
+                    #{subject := Expected} = proplists:get_value(Id, Inbox),
+                    #{
+                        <<"hits">> := [
+                            #{
+                                <<"subject">> := Expected,
+                                <<"excerpt">> := Ex,
+                                <<"excerpt_untrusted">> := true
+                            }
+                        ]
+                    } =
+                        keyword_query(#{<<"text">> => Query, <<"excerpt">> => true}),
+                    Needle =
+                        case Case of
+                            html_only -> <<"coats">>;
+                            multilingual -> <<"café"/utf8>>
+                        end,
+                    true = binary:match(Ex, Needle) =/= nomatch
+                end,
+                [
+                    J
+                 || {judgment, Case, _, _} = J <- Terms,
+                    Case =:= html_only orelse Case =:= multilingual
+                ]
+            ),
+            #{<<"hits">> := [#{<<"excerpt">> := Late}]} = keyword_query(#{
+                <<"text">> => <<"token/nothere">>, <<"fields">> => [<<"excerpt">>]
+            }),
+            true = binary:match(Late, <<"real token.">>) =/= nomatch,
+            true = string:length(Late) =< 160,
+            corpus_filter_parity(),
+            Budget = #{<<"text">> => <<"receipt">>, <<"limit">> => 100, <<"excerpt">> => true},
+            First = keyword_query(Budget),
+            #{
+                <<"count">> := 24,
+                <<"returned">> := Returned,
+                <<"truncated">> := #{<<"reason">> := <<"result_budget">>}
+            } = First,
+            ct:pal("Ranked excerpt page: ~p hits, ~p bytes", [
+                Returned, mailio_mcp_budget:size(First)
+            ]),
+            24 = length(corpus_handles(Budget))
+        end)
+    end).
+
+corpus_message(#{html := Html} = M) ->
+    mailio_mime_render:render(#{
+        headers => [
+            {<<"From">>, maps:get(from, M)},
+            {<<"To">>, maps:get(to, M)},
+            {<<"Subject">>, maps:get(subject, M)},
+            {<<"Date">>, maps:get(date, M)}
+        ],
+        type => <<"text">>,
+        subtype => <<"html">>,
+        charset => <<"utf-8">>,
+        body => Html
+    });
+corpus_message(M) ->
+    msg(M).
+
+corpus_filter_parity() ->
+    %% Every sender and recipient belongs to a .test domain. The common term
+    %% makes the same corpus eligible for the indexed and live comparisons.
+    Filters = [
+        #{<<"from">> => <<"billing@vendor.test">>},
+        #{<<"to">> => <<"me@example.test">>},
+        #{<<"subject">> => <<"Weekly digest">>},
+        #{<<"unread">> => false},
+        #{<<"unread">> => true},
+        #{<<"has_attachment">> => true},
+        #{<<"has_attachment">> => false},
+        #{<<"since">> => <<"2026-03-10T10:00:00Z">>, <<"before">> => <<"2026-03-12T10:00:00Z">>},
+        #{
+            <<"time_basis">> => <<"sent_at">>,
+            <<"on">> => <<"2026-03-03">>,
+            <<"time_zone">> => <<"UTC">>
+        },
+        #{<<"time_basis">> => <<"first_seen_at">>, <<"before">> => <<"2000-01-01T00:00:00Z">>}
+    ],
+    lists:foreach(
+        fun(F) ->
+            Args = F#{<<"fields">> => [<<"subject">>], <<"group_copies">> => false},
+            Live = corpus_handles(Args#{<<"refresh">> => true}),
+            Live = corpus_handles(Args#{<<"text">> => <<"test">>})
+        end,
+        Filters
+    ).
+
+corpus_handles(Args) ->
+    corpus_handles(Args, [], []).
+
+corpus_handles(Args, Prev, SeenCursors) ->
+    #{
+        <<"hits">> := Hits,
+        <<"returned">> := N,
+        <<"count">> := Count,
+        <<"count_approximate">> := false,
+        <<"freshness">> := #{<<"source">> := Source}
+    } = R = keyword_query(Args),
+    Source =
+        case maps:is_key(<<"text">>, Args) of
+            true -> <<"keyword_index">>;
+            false -> <<"server">>
+        end,
+    true = N =:= length(Hits) andalso N =< 20,
+    true = mailio_mcp_budget:size(R) =< 8192,
+    Handles = [H || #{<<"handle">> := H} <- Hits] ++ Prev,
+    case maps:find(<<"next_cursor">>, R) of
+        {ok, C} ->
+            true = N > 0 andalso length(Handles) < Count,
+            false = lists:member(C, SeenCursors),
+            corpus_handles(Args#{<<"cursor">> => C}, Handles, [C | SeenCursors]);
+        error ->
+            Count = length(Handles),
+            Sorted = lists:usort(Handles),
+            Count = length(Sorted),
+            Sorted
+    end.
 
 with_keyword_sup(Fun) ->
     {ok, Sup} = mailio_mcp_sup:start_link(),

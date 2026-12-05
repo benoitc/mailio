@@ -77,11 +77,15 @@ run(Principal, Args) ->
                 {Page, Remaining} = take(Rest, Limit),
                 Page2 =
                     case maps:get(excerpt, Q) of
-                        true -> with_excerpts(Page, Q, Deadline);
+                        true -> with_excerpts(Principal, Page, Q, Deadline);
                         false -> Page
                     end,
                 Basis = maps:get(basis, Q),
-                Fields = maps:get(fields, Q),
+                Fields =
+                    case maps:get(excerpt, Q) of
+                        true -> [excerpt | maps:get(fields, Q)];
+                        false -> maps:get(fields, Q)
+                    end,
                 Out = [mailio_mcp_view:hit_out(Principal, H, Fields, Basis) || H <- Page2],
                 Keys = maps:from_list([
                     {maps:get(<<"handle">>, O), tuple_to_list(sort_key(H, OrderQ))}
@@ -530,9 +534,9 @@ skip_to(Hits, After, Q) -> [H || H <- Hits, tuple_to_list(sort_key(H, Q)) > tupl
 take(L, N) when length(L) =< N -> {L, []};
 take(L, N) -> lists:split(N, L).
 
-with_excerpts(Page, _Q, _Deadline) when Page =:= [] ->
+with_excerpts(_Principal, Page, _Q, _Deadline) when Page =:= [] ->
     Page;
-with_excerpts(Page, Q, Deadline) ->
+with_excerpts(Principal, Page, Q, Deadline) ->
     Query =
         case maps:get(text, Q, undefined) of
             undefined -> maps:get(subject, Q, undefined);
@@ -555,9 +559,12 @@ with_excerpts(Page, Q, Deadline) ->
                     0 ->
                         Acc;
                     _ ->
-                        {ok, Account} = mailio_mcp_config:account(Id),
                         Hs = lists:reverse(maps:get(Id, ByAcc)),
-                        case call_worker(fun() -> excerpt_call(Account, Hs, Query) end, Deadline) of
+                        case
+                            call_worker(
+                                fun() -> excerpt_call(Principal, Id, Hs, Query) end, Deadline
+                            )
+                        of
                             {ok, Map} ->
                                 maps:merge(
                                     Acc,
@@ -579,8 +586,21 @@ with_excerpts(Page, Q, Deadline) ->
      || H <- Page
     ].
 
-excerpt_call(Account, Hits, Query) ->
-    mailio_mcp_adapter:call(Account, excerpts, [Hits, Query]).
+excerpt_call(Principal, Id, Hits, Query) ->
+    maybe
+        ok ?= mailio_mcp_authz:check(Principal, Id, read),
+        {ok, Account} ?= mailio_mcp_config:account(Id),
+        Snippets =
+            case Hits of
+                [#{keyword_scope := _} | _] -> mailio_mcp_keyword:excerpts(Account, Hits, Query);
+                _ -> mailio_mcp_adapter:call(Account, excerpts, [Hits, Query])
+            end,
+        ok ?= mailio_mcp_authz:check(Principal, Id, read),
+        {ok, Account} ?= mailio_mcp_config:account(Id),
+        Snippets
+    else
+        _ -> #{}
+    end.
 
 excerpt_key(#{mailbox := M, uv := V, uid := U}) -> {M, V, U};
 excerpt_key(#{mailbox := M, uidl := L}) -> {M, L}.

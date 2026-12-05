@@ -8,15 +8,17 @@ This page lists what mailio_mcp does today and how much of it a test covers. You
 
 ## Measured cost
 
-Measured on 2026-11-24, after mailboxes were opened with EXAMINE for every read, by the end-to-end suite against GreenMail, one account, one local day, text filter and attachment filter:
+The end-to-end suite measured these calls against GreenMail on 2026-12-05, using one account, one local day, a text filter and an attachment filter.
 
 | Call | Response | IMAP commands | Wire bytes to and from the server |
 |---|---|---|---|
-| Cold search | 395 bytes | 4 | 1,878 |
-| Warm search (cache) | 455 bytes | 0 | 0 |
-| Unchanged poll (`mail_changes`) | 83 bytes | 3 | 697 |
+| Cold search | 394 bytes | 4 | 1,871 |
+| Warm search (cache) | 454 bytes | 0 | 0 |
+| Unchanged poll (`mail_changes`) | 83 bytes | 3 | 694 |
 
 IMAP commands are the ones the adapter sends; the login and logout around them are not counted, and neither is a connection attempt that never reached a server. GreenMail has no CONDSTORE, so the unchanged poll compares the flags of every message. With QRESYNC the server reports only what changed, so an unchanged poll lists no flags at all.
+
+On Dovecot, the first ranked page for 24 matching messages with long UTF-8 subjects returned 10 hits with excerpts in 7,567 bytes. The remaining hits were available by cursor.
 
 ## Features
 
@@ -45,7 +47,7 @@ IMAP commands are the ones the adapter sends; the login and logout around them a
 | Partial coverage when a candidate cap is reached | yes | no | Reported as `partial`. A failed IMAP metadata fetch, an unreadable POP3 index entry, or POP3 messages outside the index batch also mark the account partial instead of looking empty |
 | [Persistent IMAP keyword search](keyword-search.md) | yes | yes | Dovecot covers live fallback, ranked pages, restart, expunge, sender, recipient, subject, unread, date and attachment filters, and paging after a flag change. A scripted server covers incomplete listings and mismatched body responses. |
 | [Opt-in BM25 comparison](shadow-search.md) | yes | yes | Dovecot checks overlap on a body match and preserves the unread flag. GreenMail checks a body-only POP3 match absent from the live response. The scripted server covers account selection, exclusions, sample limits and worker timeout. |
-| Query-centered excerpts | yes | partly | With `excerpt`, the IMAP excerpt is centered on the searched text when the body can be fetched read-only; otherwise it starts at the beginning. The centering is unit tested; the fetch path is not covered by a server test |
+| Query-centered excerpts | yes | yes | Request `excerpt` in `fields`. A ranked IMAP hit can show a matching subject, address, filename or decoded body passage. Dovecot tests cover a filename match and plain text, HTML and multilingual bodies. Live IMAP search centers on literal text when available and can fall back to a prefix. Returned excerpts are marked untrusted. |
 | One time limit per search request | yes | yes | Account lookups, fingerprint fetches and excerpt fetching share `search_deadline_ms`; tested with servers that never answer, with a server that answers search but stalls body fetches, and with an excerpt fetch cut off after starting |
 | Changes survive a refused metadata fetch | yes | yes | `mail_changes` reports the refusal as an error and the previous checkpoint stays usable; a retry reports the delivery. Tested on the QRESYNC path and the full comparison against the fake server |
 | Attachments: list, open one part, resource link | yes | yes | Text parts are paged; binary parts up to 64 KiB with `include_content`, larger ones through the resource |

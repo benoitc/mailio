@@ -4,7 +4,7 @@
 %%% @doc An opt-in keyword index for one IMAP mailbox. A snapshot contains
 %%% BM25 term frequencies, dates and attachment counts. Inventory equality is checked on use.
 -module(mailio_mcp_keyword).
--export([lookup/4, backfill/5]).
+-export([lookup/4, backfill/5, excerpts/3]).
 
 -define(MAX_FILE, 33554432).
 
@@ -70,7 +70,10 @@ serve(P, #{id := Id} = Account, Box, Q, Max, CountOnly) ->
                     Revision = binary:encode_hex(
                         crypto:hash(sha256, term_to_binary(State)), lowercase
                     ),
-                    Ordered = [H#{keyword_rank => N} || {N, H} <- lists:enumerate(Hits)],
+                    Ordered = [
+                        H#{keyword_rank => N, keyword_scope => Scope}
+                     || {N, H} <- lists:enumerate(Hits)
+                    ],
                     {ok, Ordered, #{capped => length(Eligible) > Limit, candidates => length(Hits)},
                         Revision};
                 {error, unavailable_filter} ->
@@ -80,6 +83,55 @@ serve(P, #{id := Id} = Account, Box, Q, Max, CountOnly) ->
             end;
         _ ->
             schedule(P, Id, Box, CountOnly)
+    end.
+
+%% Enrich only the returned page. Use BM25's own query tokens, including the
+%% pieces of invoice numbers and addresses. Its tokens are ASCII alphanumeric.
+excerpts(Account, Hits, Query) when is_binary(Query), byte_size(Query) =< 512 ->
+    Terms = maps:keys(barrel_vectordb_bm25:encode(barrel_vectordb_bm25:new(), Query)),
+    case Terms of
+        [] ->
+            #{};
+        _ ->
+            {ok, Pattern} = re:compile(
+                [<<"(?<![a-zA-Z0-9])(?:">>, lists:join(<<"|">>, Terms), <<")(?![a-zA-Z0-9])">>],
+                [caseless, unicode]
+            ),
+            lists:foldl(fun(H, Acc) -> snippet(Account, H, Pattern, Acc) end, #{}, Hits)
+    end.
+
+snippet(Account, #{keyword_scope := Scope, mailbox := Box, uid := Uid, uv := UV} = H, Pattern, Acc) ->
+    case scope(Account, Box) =:= Scope of
+        false ->
+            Acc;
+        true ->
+            Text =
+                case match_fields(mailio_mcp_shadow:document_fields(H), Pattern) of
+                    undefined ->
+                        case
+                            mailio_mcp_imap:read_message(Account, mailio_mcp_view:loc(H), #{
+                                limit => 4096, strict_index => true
+                            })
+                        of
+                            {ok, #{text := Body}} -> match_fields([Body], Pattern);
+                            _ -> undefined
+                        end;
+                    Header ->
+                        Header
+                end,
+            case Text of
+                undefined -> Acc;
+                _ -> Acc#{{Box, UV, Uid} => Text}
+            end
+    end.
+
+match_fields([], _) ->
+    undefined;
+match_fields([Field | Rest], Pattern) ->
+    Text = re:replace(Field, <<"\\s+">>, <<" ">>, [global, {return, binary}]),
+    case re:run(Text, Pattern, [{capture, first, index}]) of
+        {match, [{Pos, _}]} -> mailio_mcp_imap:center_excerpt_at(Text, Pos);
+        nomatch -> match_fields(Rest, Pattern)
     end.
 
 %% Count-only requests can use a ready index without initiating body fetches.
