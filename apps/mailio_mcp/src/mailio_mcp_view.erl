@@ -97,7 +97,7 @@ field(size, H, _, A) ->
 field(excerpt, H, _, A) ->
     case maps:get(excerpt, H, undefined) of
         undefined -> A;
-        E -> A#{<<"excerpt">> => E}
+        E -> A#{<<"excerpt">> => E, <<"excerpt_untrusted">> => true}
     end;
 field(copies, H, _, A) ->
     case maps:get(copies, H, []) of

@@ -19,7 +19,13 @@
     excerpts/3
 ]).
 -export([parse_bodystructure/1, is_attachment/1, body_part/1]).
--export([local_match/2, center_excerpt/2, keyword_inventory/3, keyword_hits/5, keyword_hits/7]).
+-export([
+    local_match/2,
+    center_excerpt/2,
+    center_excerpt_at/2,
+    keyword_inventory/3,
+    keyword_hits/5, keyword_hits/7
+]).
 
 -define(HDR_FIELDS, <<"FROM TO CC REPLY-TO SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES">>).
 -define(FETCH_META,
@@ -960,33 +966,34 @@ excerpt_one(C, #{mailbox := Box, uv := UV, uid := Uid, parts := Parts}, Query, A
 %% text. Lengths are in characters, so UTF-8 is never cut inside a code point.
 -spec center_excerpt(binary(), binary() | undefined) -> binary().
 center_excerpt(Text, Query) when is_binary(Text) ->
-    Len = string:length(Text),
     case query_byte_pos(Text, Query) of
-        undefined ->
-            mailio_mcp_budget:shorten(Text, ?EXCERPT_CHARS);
-        BytePos ->
-            Start = max(0, char_pos(Text, BytePos) - ?EXCERPT_CONTEXT_CHARS),
-            Slice = string:slice(Text, Start, ?EXCERPT_CHARS),
-            Marked =
-                case {Start > 0, Start + ?EXCERPT_CHARS < Len} of
-                    {true, true} ->
-                        [<<"…"/utf8>>, Slice, <<"…"/utf8>>];
-                    {true, false} ->
-                        [<<"…"/utf8>>, Slice];
-                    {false, true} ->
-                        [Slice, <<"…"/utf8>>];
-                    {false, false} ->
-                        Slice
-                end,
-            Final =
-                case is_binary(Marked) of
-                    true -> Marked;
-                    false -> iolist_to_binary(Marked)
-                end,
-            mailio_mcp_budget:shorten(Final, ?EXCERPT_CHARS)
+        undefined -> mailio_mcp_budget:shorten(Text, ?EXCERPT_CHARS);
+        BytePos -> center_excerpt_at(Text, BytePos)
     end;
 center_excerpt(Text, _) ->
     Text.
+
+center_excerpt_at(Text, BytePos) ->
+    Len = string:length(Text),
+    Start = max(0, char_pos(Text, BytePos) - ?EXCERPT_CONTEXT_CHARS),
+    Slice = string:slice(Text, Start, ?EXCERPT_CHARS),
+    Marked =
+        case {Start > 0, Start + ?EXCERPT_CHARS < Len} of
+            {true, true} ->
+                [<<"…"/utf8>>, Slice, <<"…"/utf8>>];
+            {true, false} ->
+                [<<"…"/utf8>>, Slice];
+            {false, true} ->
+                [Slice, <<"…"/utf8>>];
+            {false, false} ->
+                Slice
+        end,
+    Final =
+        case is_binary(Marked) of
+            true -> Marked;
+            false -> iolist_to_binary(Marked)
+        end,
+    mailio_mcp_budget:shorten(Final, ?EXCERPT_CHARS).
 
 %% Byte position of the first query term occurrence in Text, or undefined.
 query_byte_pos(_Text, undefined) ->

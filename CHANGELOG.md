@@ -6,6 +6,8 @@
 
 #### Added
 
+- Ranked keyword searches can show the subject, address, attachment name or body passage that matched. Requested excerpts are marked as untrusted mail content.
+
 - You can enable ranked keyword search for one IMAP mailbox. You can narrow ranked results by sender, recipient, subject, read status, date and attachment presence before the result limit applies. Indexing resumes from saved progress, and live search remains available while it catches up.
 
 - You can compare live keyword searches with BM25 on a small read-only mailbox sample. You choose the accounts. Search results still come from the mail server.

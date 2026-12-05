@@ -33,6 +33,8 @@ You can combine up to 512 bytes of search text with sender, recipient, subject, 
 
 IMAP checks addresses, subjects and read flags against the current mailbox. The index checks attachment presence and the exact time window, including the start and excluding the end. Use `time_basis` to choose when the message was received, sent or first seen by the service. A backfill records the first observation if the service has never seen that message. The service applies the candidate limit to the ranked messages that pass every filter. If a change to read flags changes the matches between pages, start again with the first page. An older index rebuilds once to collect the new fields. Searches across accounts and POP3 searches still use live search.
 
+To see why a result matched, include `"excerpt"` in `fields`. The excerpt shows up to 160 characters around a matching keyword in the subject, an address or an attachment name. If those fields have no match, the service reads the indexed portion of the body again without marking the message as read. If it cannot verify a match before the search deadline, you still get the hit. Treat excerpts marked `excerpt_untrusted` as mail content.
+
 In an Erlang shell, `mailio_mcp_shadow:status()` shows completion, failure and timeout counts. The most recent completed backfill reports how many messages it indexed and how many it fetched that time. A body that cannot be read can prevent full coverage.
 
 ## Stop the prototype

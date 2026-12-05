@@ -5,7 +5,7 @@
 -module(mailio_mcp_shadow).
 -behaviour(gen_server).
 
--export([start_link/0, offer/7, status/0, document/1, request_build/3]).
+-export([start_link/0, offer/7, status/0, document/1, document_fields/1, request_build/3]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 start_link() -> gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
@@ -229,6 +229,9 @@ compare(P, Id, Box, Text, K, Live, N) ->
 key(H) -> crypto:hash(sha256, term_to_binary(mailio_mcp_view:loc(H))).
 
 document(H) ->
+    iolist_to_binary(lists:join(<<" ">>, document_fields(H))).
+
+document_fields(H) ->
     Addrs = [
         field(A, F, 256)
      || List <- [from, to, cc],
@@ -236,9 +239,7 @@ document(H) ->
         F <- [name, address]
     ],
     Names = [field(A, name, 256) || A <- lists:sublist(maps:get(attachments, H, []), 4)],
-    iolist_to_binary(
-        lists:join(<<" ">>, [field(H, subject, 512), field(H, text, 4096) | Addrs ++ Names])
-    ).
+    [field(H, subject, 512), field(H, text, 4096) | Addrs ++ Names].
 
 field(M, K, Max) ->
     case maps:get(K, M, undefined) of
