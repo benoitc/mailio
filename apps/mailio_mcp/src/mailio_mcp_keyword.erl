@@ -2,7 +2,7 @@
 %%% Apache License 2.0
 %%%
 %%% @doc An opt-in keyword index for one IMAP mailbox. A snapshot contains
-%%% BM25 term frequencies and UIDs. Inventory equality is checked on use.
+%%% BM25 term frequencies, dates and attachment counts. Inventory equality is checked on use.
 -module(mailio_mcp_keyword).
 -export([lookup/4, backfill/5]).
 
@@ -16,14 +16,8 @@ lookup(
 ) when
     is_binary(T), byte_size(T) > 0, byte_size(T) =< 512
 ->
-    Filters = [since, before, has_attachment],
-    case
-        {
-            configured_limit(Id, Box),
-            lists:all(fun(K) -> maps:get(K, Q, undefined) =:= undefined end, Filters)
-        }
-    of
-        {Max, true} when is_integer(Max) ->
+    case configured_limit(Id, Box) of
+        Max when is_integer(Max) ->
             %% Other callers go live while a request loads and scores the snapshot.
             Lock = {{?MODULE, node()}, self()},
             try
@@ -52,11 +46,15 @@ configured_limit(Id, Box) ->
 serve(P, #{id := Id} = Account, Box, Q, Max, CountOnly) ->
     Scope = scope(Account, Box),
     case load(Scope) of
-        {ok, UV, Uids, Index} when length(Uids) =< Max ->
+        {ok, UV, Metadata, Index} when map_size(Metadata) =< Max ->
+            Uids = lists:sort(maps:keys(Metadata)),
             Limit = min(Max, maps:get(max_candidates, Q)),
             Scored = barrel_vectordb_bm25:search(Index, maps:get(text, Q), Max),
             Ranked = lists:sort([{-Score, binary_to_integer(K)} || {K, Score} <- Scored]),
-            Ids = [Uid || {_, Uid} <- Ranked],
+            Ids = [
+                Uid
+             || {_, Uid} <- Ranked, mailio_mcp_imap:local_match(maps:get(Uid, Metadata), Q)
+            ],
             Filters = maps:filter(
                 fun(_, V) -> V =/= undefined end, maps:with([from, to, subject, unread], Q)
             ),
@@ -96,22 +94,23 @@ backfill(P, Id, Box, Max, Batch) ->
     {ok, #{incoming := #{protocol := imap}} = Account} = mailio_mcp_config:account(Id),
     Scope = scope(Account, Box),
     {ok, UV, All} = mailio_mcp_imap:keyword_inventory(Account, Box, Max),
-    {Held, Index} =
+    {Metadata, Index} =
         case load(Scope) of
             {ok, UV, Known, Old} -> {Known, Old};
-            _ -> {[], barrel_vectordb_bm25:new()}
+            _ -> {#{}, barrel_vectordb_bm25:new()}
         end,
-    Keep = ordsets:intersection(Held, All),
+    Held = lists:sort(maps:keys(Metadata)),
+    Keep = maps:with(All, Metadata),
     Clean = lists:foldl(
         fun(U, I) -> barrel_vectordb_bm25:remove(I, integer_to_binary(U)) end,
         Index,
         ordsets:subtract(Held, All)
     ),
-    Missing = ordsets:subtract(All, Keep),
+    Missing = ordsets:subtract(All, Held),
     %% Saving each batch makes a killed worker resumable. An incomplete
     %% checkpoint cannot serve because its UID inventory differs.
     Batches = batches(Missing, Batch, length(Missing)),
-    Fetch = fun(Uid, I) ->
+    Fetch = fun(Uid, {Docs, I}) ->
         ok = mailio_mcp_authz:check(P, Id, read),
         {ok, Account} = mailio_mcp_config:account(Id),
         Loc = #{mailbox => Box, uv => UV, uid => Uid},
@@ -119,13 +118,17 @@ backfill(P, Id, Box, Max, Batch) ->
             limit => 4096, strict_index => true
         }),
         Loc = mailio_mcp_view:loc(Doc),
-        barrel_vectordb_bm25:add(I, integer_to_binary(Uid), mailio_mcp_shadow:document(Doc))
+        {_, First} = mailio_mcp_store:observe({imap, Id, Box, UV, Uid}, #{}),
+        Fields = maps:with([received_at, sent_at, attachment_count], Doc),
+        Updated = barrel_vectordb_bm25:add(
+            I, integer_to_binary(Uid), mailio_mcp_shadow:document(Doc)
+        ),
+        {Docs#{Uid => Fields#{first_seen_at => First}}, Updated}
     end,
-    Write = fun(Us, {Ks, I}) ->
-        Ix = lists:foldl(Fetch, I, Us),
-        Keys = ordsets:union(Ks, Us),
-        ok = save(Scope, UV, Keys, Ix),
-        {Keys, Ix}
+    Write = fun(Us, Acc) ->
+        {Docs, Ix} = lists:foldl(Fetch, Acc, Us),
+        ok = save(Scope, UV, Docs, Ix),
+        {Docs, Ix}
     end,
     case Batches of
         [] ->
@@ -147,6 +150,7 @@ batches(Uids, N, Left) ->
 scope(#{id := Id, incoming := In, auth := #{user := User}}, Box) ->
     crypto:hash(sha256, term_to_binary({1, Id, In, User, Box})).
 
+%% Keep the filename stable across upgrades. The header identifies the format.
 path() -> filename:join([mailio_mcp_config:data_dir(), "imap-keyword", "index.v1"]).
 
 load(Scope) ->
@@ -158,12 +162,13 @@ load(Scope) ->
                 {ok, Size} = file:position(F, eof),
                 true = Size >= 36 andalso Size =< ?MAX_FILE,
                 {ok, 0} = file:position(F, bof),
-                {ok, <<"MKI1", Hash:32/binary, Bin/binary>>} = file:read(F, Size),
+                {ok, <<"MKI2", Hash:32/binary, Bin/binary>>} = file:read(F, Size),
                 Hash = crypto:hash(sha256, Bin),
                 %% An uncompressed external tuple, as emitted by save/4.
                 <<131, 104, 4, _/binary>> = Bin,
-                {Scope, UV, Uids, Index} = binary_to_term(Bin, [safe]),
-                {ok, UV, Uids, Index}
+                {Scope, UV, Metadata, Index} = binary_to_term(Bin, [safe]),
+                true = is_map(Metadata),
+                {ok, UV, Metadata, Index}
             catch
                 _:_ -> missing
             after
@@ -173,13 +178,13 @@ load(Scope) ->
             missing
     end.
 
-save(Scope, UV, Keys, Index) ->
+save(Scope, UV, Metadata, Index) ->
     File = path(),
     ok = filelib:ensure_dir(File),
     ok = file:change_mode(filename:dirname(File), 8#700),
-    Bin = term_to_binary({Scope, UV, Keys, Index}),
+    Bin = term_to_binary({Scope, UV, Metadata, Index}),
     true = byte_size(Bin) + 36 =< ?MAX_FILE,
     Tmp = File ++ ".tmp",
-    ok = file:write_file(Tmp, [<<"MKI1">>, crypto:hash(sha256, Bin), Bin], [raw, binary, sync]),
+    ok = file:write_file(Tmp, [<<"MKI2">>, crypto:hash(sha256, Bin), Bin], [raw, binary, sync]),
     ok = file:change_mode(Tmp, 8#600),
     ok = file:rename(Tmp, File).

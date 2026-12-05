@@ -259,6 +259,7 @@ seed_three() ->
             from => <<"b@x.test">>,
             to => <<"me@x.test">>,
             subject => <<"Lunch">>,
+            date => <<"Mon, 23 Nov 2026 10:00:01 +0100">>,
             body => <<"Noon?\r\n">>
         })
     ),
@@ -586,7 +587,12 @@ persistent_keyword_index(Config) ->
     ok = application:set_env([{mailio_mcp, Settings}]),
     Args = #{<<"account_ids">> => [Id], <<"text">> => <<"invoice pay">>},
     try
-        with_keyword_sup(fun() ->
+        FirstCutoff = with_keyword_sup(fun() ->
+            #{<<"count">> := 1} = keyword_query(#{<<"subject">> => <<"Lunch">>}),
+            [#{uv := Generation, uid := LunchUid}] = hits(#{subject => <<"Lunch">>}),
+            {known, First} = mailio_mcp_store:observe({imap, Id, Box, Generation, LunchUid}, #{}),
+            %% Give the backfill a later observation second than the earlier live search.
+            timer:sleep(max(0, (First + 1) * 1000 - erlang:system_time(millisecond))),
             #{<<"count">> := 0} = keyword_query(Args#{<<"count_only">> => true}),
             #{completed := 0, state := idle} = mailio_mcp_shadow:status(),
             #{<<"count">> := 0} = keyword_query(Args),
@@ -594,7 +600,8 @@ persistent_keyword_index(Config) ->
             #{
                 <<"hits">> := [#{<<"subject">> := <<"Invoice 2026">>}],
                 <<"freshness">> := #{<<"source">> := <<"keyword_index">>}
-            } = keyword_query(Args)
+            } = keyword_query(Args),
+            mailio_mcp_time:to_rfc3339(First + 1)
         end),
         with_keyword_sup(fun() ->
             #{<<"count">> := 1, <<"freshness">> := #{<<"source">> := <<"keyword_index">>}} =
@@ -608,7 +615,7 @@ persistent_keyword_index(Config) ->
                 keyword_query(Page),
             #{<<"hits">> := [#{<<"subject">> := <<"Lunch">>}]} =
                 keyword_query(Page#{<<"cursor">> => Token}),
-            filtered_keyword_queries(Args, Uid),
+            filtered_keyword_queries(Args, Uid, FirstCutoff),
             purge(Box),
             #{<<"count">> := 0, <<"freshness">> := #{<<"source">> := <<"server">>}} = keyword_query(
                 Args
@@ -629,7 +636,7 @@ persistent_keyword_index(Config) ->
         )
     end.
 
-filtered_keyword_queries(Args, InvoiceUid) ->
+filtered_keyword_queries(Args, InvoiceUid, FirstCutoff) ->
     Query = Args#{
         <<"text">> => <<"invoice pay lunch">>,
         <<"from">> => <<"b@x.test">>,
@@ -646,6 +653,7 @@ filtered_keyword_queries(Args, InvoiceUid) ->
             <<"count_approximate">> := false,
             <<"freshness">> := #{<<"source">> := <<"keyword_index">>}
         } = keyword_query(Query),
+        keyword_metadata_filters(Args, FirstCutoff),
         lists:foreach(
             fun({K, V}) ->
                 #{<<"count">> := 0, <<"freshness">> := #{<<"source">> := <<"keyword_index">>}} =
@@ -674,6 +682,41 @@ filtered_keyword_queries(Args, InvoiceUid) ->
     end),
     {error, cursor_query_mismatch} =
         mailio_mcp_search:run(<<"reader">>, Page#{<<"cursor">> => Cursor}).
+
+keyword_metadata_filters(Args, FirstCutoff) ->
+    Cases = [
+        {#{<<"time_basis">> => <<"first_seen_at">>, <<"before">> => FirstCutoff}, [<<"Lunch">>]},
+        {#{<<"since">> => <<"2026-03-12T10:00:00Z">>}, [<<"Lunch">>]},
+        {#{<<"before">> => <<"2026-03-12T10:00:00Z">>}, [<<"Invoice 2026">>]},
+        {#{<<"time_basis">> => <<"sent_at">>, <<"since">> => <<"2026-11-23T09:00:01Z">>}, [
+            <<"Lunch">>
+        ]},
+        {#{<<"has_attachment">> => false}, [<<"Lunch">>]},
+        {#{<<"has_attachment">> => true}, [<<"Invoice 2026">>]},
+        {#{<<"has_attachment">> => true, <<"since">> => <<"2026-03-12T10:00:00Z">>}, []},
+        {#{<<"time_basis">> => <<"first_seen_at">>, <<"before">> => <<"2000-01-01T00:00:00Z">>}, []}
+    ],
+    lists:foreach(
+        fun({Filters, Expected}) ->
+            Query = maps:merge(Args#{<<"text">> => <<"invoice pay lunch">>}, Filters),
+            #{
+                <<"hits">> := Results,
+                <<"count_approximate">> := false,
+                <<"freshness">> := #{<<"source">> := <<"keyword_index">>}
+            } = keyword_query(Query),
+            Expected = [S || #{<<"subject">> := S} <- Results],
+            %% Ask live search about each text candidate without a cap hiding the other.
+            Live = [
+                S
+             || S <- [<<"Invoice 2026">>, <<"Lunch">>],
+                maps:get(
+                    <<"count">>, keyword_query(Filters#{<<"subject">> => S, <<"refresh">> => true})
+                ) =:= 1
+            ],
+            Expected = Live
+        end,
+        Cases
+    ).
 
 with_keyword_sup(Fun) ->
     {ok, Sup} = mailio_mcp_sup:start_link(),
