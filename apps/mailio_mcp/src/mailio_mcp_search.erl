@@ -8,8 +8,6 @@
 
 -export([run/2]).
 
--define(DEFAULT_FIELDS, [from, subject, date, flags, attachments]).
-
 %% One absolute deadline, shared by every account worker of one request, so
 %% the total wait does not grow with the number of accounts searched.
 deadline_ms() -> mailio_mcp_config:limit(search_deadline_ms, 25000).
@@ -18,9 +16,8 @@ deadline_ms() -> mailio_mcp_config:limit(search_deadline_ms, 25000).
 run(Principal, Args) ->
     maybe
         {ok, Accounts} ?= mailio_mcp_authz:select_accounts(Principal, Args),
-        {ok, Q} ?= parse_query(Args),
-        QHash = qhash(Accounts, Q),
-        {ok, After} ?= decode_cursor(Principal, QHash, Args),
+        {ok, Q} ?= mailio_mcp_search_query:parse(Args),
+        {ok, QHash, After} ?= mailio_mcp_search_query:cursor(Principal, Accounts, Q, Args),
         CountOnly = maps:get(count_only, Q),
         %% One absolute deadline for the whole request: account workers,
         %% fingerprint workers and excerpt fetching share it, so the total
@@ -33,7 +30,7 @@ run(Principal, Args) ->
                 [{keyword, Revision}] -> Revision;
                 _ -> live
             end,
-        ok ?= cursor_order(After, Order),
+        ok ?= mailio_mcp_search_query:cursor_order(After, Order),
         OrderQ = Q#{order => Order},
         Hits1 = [H || H <- Hits0, first_seen_ok(H, Q)],
         Sorted = lists:sort(fun(A, B) -> sort_key(A, OrderQ) =< sort_key(B, OrderQ) end, Hits1),
@@ -106,155 +103,17 @@ run(Principal, Args) ->
     end.
 
 %%====================================================================
-%% Query parsing
-%%====================================================================
-
-parse_query(Args) ->
-    Tz = maps:get(<<"time_zone">>, Args, undefined),
-    maybe
-        {ok, Basis} ?= basis(maps:get(<<"time_basis">>, Args, <<"received_at">>)),
-        {ok, Since, Before} ?= window(Args, Tz),
-        {ok, Fields} ?= fields(maps:get(<<"fields">>, Args, undefined)),
-        {ok, #{
-            mailboxes => mailboxes(maps:get(<<"mailbox">>, Args, undefined)),
-            from => str(maps:get(<<"from">>, Args, undefined)),
-            to => str(maps:get(<<"to">>, Args, undefined)),
-            subject => str(maps:get(<<"subject">>, Args, undefined)),
-            text => str(maps:get(<<"text">>, Args, undefined)),
-            unread => maps:get(<<"unread">>, Args, undefined),
-            has_attachment => maps:get(<<"has_attachment">>, Args, undefined),
-            basis => Basis,
-            since => Since,
-            before => Before,
-            limit => maps:get(<<"limit">>, Args, undefined),
-            fields => Fields,
-            count_only => maps:get(<<"count_only">>, Args, false) =:= true,
-            excerpt => maps:get(<<"excerpt">>, Args, false) =:= true orelse
-                lists:member(excerpt, Fields),
-            group_copies => maps:get(<<"group_copies">>, Args, true) =/= false,
-            refresh => maps:get(<<"refresh">>, Args, false) =:= true,
-            max_candidates => mailio_mcp_config:limit(max_candidates, 200)
-        }}
-    end.
-
-str(undefined) -> undefined;
-str(<<>>) -> undefined;
-str(B) when is_binary(B) -> B;
-str(_) -> undefined.
-
-mailboxes(undefined) -> [<<"INBOX">>];
-mailboxes(B) when is_binary(B) -> [B];
-mailboxes(L) when is_list(L), L =/= [] -> lists:usort(L);
-mailboxes(_) -> [<<"INBOX">>].
-
-basis(<<"received_at">>) -> {ok, received_at};
-basis(<<"sent_at">>) -> {ok, sent_at};
-basis(<<"first_seen_at">>) -> {ok, first_seen_at};
-basis(_) -> {error, {bad_argument, <<"time_basis (received_at, sent_at or first_seen_at)">>}}.
-
-window(Args, Tz) ->
-    case maps:get(<<"on">>, Args, undefined) of
-        undefined ->
-            maybe
-                {ok, S} ?= bound(maps:get(<<"since">>, Args, undefined), Tz),
-                {ok, B} ?= bound(maps:get(<<"before">>, Args, undefined), Tz),
-                {ok, S, B}
-            end;
-        Day when Tz =:= undefined ->
-            _ = Day,
-            {error, time_zone_required};
-        Day ->
-            case mailio_mcp_time:day_window(Day, Tz) of
-                {ok, S, E} -> {ok, S, E};
-                {error, _} = Er -> Er
-            end
-    end.
-
-bound(undefined, _) ->
-    {ok, undefined};
-bound(V, Tz) ->
-    case Tz of
-        undefined -> ok;
-        _ -> ok
-    end,
-    case mailio_mcp_time:parse_bound(V, Tz) of
-        {ok, T, _} -> {ok, T};
-        {error, _} = E -> E
-    end.
-
-fields(undefined) ->
-    {ok, ?DEFAULT_FIELDS};
-fields(L) when is_list(L) ->
-    Known = #{
-        <<"from">> => from,
-        <<"to">> => to,
-        <<"subject">> => subject,
-        <<"date">> => date,
-        <<"flags">> => flags,
-        <<"attachments">> => attachments,
-        <<"size">> => size,
-        <<"excerpt">> => excerpt,
-        <<"copies">> => copies
-    },
-    case [maps:find(F, Known) || F <- L] of
-        Fs when Fs =/= [] ->
-            case
-                lists:all(
-                    fun
-                        ({ok, _}) -> true;
-                        (_) -> false
-                    end,
-                    Fs
-                )
-            of
-                true ->
-                    {ok, [F || {ok, F} <- Fs]};
-                false ->
-                    {error,
-                        {bad_argument,
-                            <<"fields (from,to,subject,date,flags,attachments,size,excerpt,copies)">>}}
-            end;
-        _ ->
-            {ok, ?DEFAULT_FIELDS}
-    end;
-fields(_) ->
-    {error, {bad_argument, <<"fields">>}}.
-
-qhash(Accounts, Q) ->
-    Canon = maps:without([limit, fields, count_only, excerpt, refresh], Q),
-    binary:encode_hex(
-        crypto:hash(sha256, term_to_binary({lists:sort(Accounts), Canon})), lowercase
-    ).
-
-%% Collision-resistant hash of the canonical per-account query. A phash2
-%% bucket could return one query's hits for a different query.
-cache_hash(AQ) ->
-    binary:encode_hex(crypto:hash(sha256, term_to_binary(AQ)), lowercase).
-
-decode_cursor(Principal, QHash, Args) ->
-    case maps:get(<<"cursor">>, Args, undefined) of
-        undefined ->
-            {ok, undefined};
-        Token ->
-            case mailio_mcp_handle:decode(cursor, Principal, Token) of
-                {ok, #{<<"q">> := QHash, <<"k">> := K}} -> {ok, list_to_tuple(K)};
-                {ok, _} -> {error, cursor_query_mismatch};
-                {error, _} -> {error, invalid_cursor}
-            end
-    end.
-
-%%====================================================================
 %% Per-account search
 %%====================================================================
 
 parallel(Principal, Accounts, Q, Deadline) ->
     Self = self(),
-    PerAccount = Q#{single_account => length(Accounts) =:= 1},
+    Single = length(Accounts) =:= 1,
     Workers = [
         begin
             Ref = make_ref(),
             {Pid, MRef} = spawn_monitor(fun() ->
-                Self ! {Ref, account_search(Principal, Id, PerAccount)}
+                Self ! {Ref, account_search(Principal, Id, Q, Single, Deadline)}
             end),
             {Id, Ref, Pid, MRef}
         end
@@ -314,76 +173,23 @@ call_worker(Fun, Deadline) ->
         cut
     end.
 
-account_search(Principal, Id, Q) ->
-    case mailio_mcp_authz:check(Principal, Id, read) of
-        ok ->
-            {ok, Account} = mailio_mcp_config:account(Id),
-            AQ0 = maps:with(
-                [
-                    mailboxes,
-                    from,
-                    to,
-                    subject,
-                    text,
-                    unread,
-                    has_attachment,
-                    basis,
-                    since,
-                    before,
-                    max_candidates
-                ],
-                Q
-            ),
-            AQ =
-                case maps:find(max_candidates, Account) of
-                    {ok, N} -> AQ0#{max_candidates => N};
-                    error -> AQ0
-                end,
-            Lookup =
-                case maps:get(single_account, Q) of
-                    true ->
-                        mailio_mcp_keyword:lookup(Principal, Account, AQ, maps:get(count_only, Q));
-                    false ->
-                        live
-                end,
-            case Lookup of
-                {ok, Hits, Info, Revision} -> {ok, decorate(Hits), Info, {keyword, Revision}};
-                fallback -> checked_live_search(Principal, Account, Id, AQ);
-                live -> live_search(Account, Id, AQ, maps:get(refresh, Q))
-            end;
-        {error, _} = E ->
-            E
-    end.
-
-checked_live_search(Principal, Account, Id, AQ) ->
-    case {mailio_mcp_authz:check(Principal, Id, read), mailio_mcp_config:account(Id)} of
-        {ok, {ok, Account}} -> live_search(Account, Id, AQ, true);
-        _ -> {error, unknown_account}
-    end.
-
-live_search(Account, Id, AQ, Refresh) ->
-    %% The generation is captured before the provider call: an
-    %% invalidation that lands while the search runs must not be
-    %% overwritten by this result when it comes back.
-    Epoch = mailio_mcp_cache:epoch(Id),
-    Key = {search, maps:get(mailboxes, AQ), cache_hash(AQ)},
-    case Refresh of
-        false ->
-            case mailio_mcp_cache:get(Id, Key) of
-                {ok, {Hits, Info}, Age} -> {ok, decorate(Hits), Info, {cache, Age}};
-                miss -> fresh(Account, Id, Key, AQ, Epoch)
-            end;
-        true ->
-            fresh(Account, Id, Key, AQ, Epoch)
-    end.
-
-fresh(Account, Id, Key, AQ, Epoch) ->
-    case mailio_mcp_adapter:call(Account, search, [AQ]) of
-        {ok, Hits, Info} ->
-            mailio_mcp_cache:put(Id, Key, {Hits, Info}, Epoch),
-            {ok, decorate(Hits), Info, fresh};
-        {error, _} = E ->
-            E
+account_search(Principal, Id, Plan, Single, Deadline) ->
+    maybe
+        ok ?= mailio_mcp_authz:check(Principal, Id, read),
+        {ok, Account} ?= mailio_mcp_config:account(Id),
+        Filters = mailio_mcp_search_query:for_account(Plan, Account),
+        Options = #{
+            principal => Principal,
+            deadline => Deadline,
+            refresh => maps:get(refresh, Plan),
+            count_only => maps:get(count_only, Plan)
+        },
+        {ok, Hits, Info, Source} ?=
+            mailio_mcp_search_backend:run(Account, Filters, Options, Single),
+        {ok, decorate(Hits), Info, Source}
+    else
+        error -> {error, unknown_account};
+        {error, _} = E -> E
     end.
 
 %% Record each occurrence once (restart and retry safe) and attach its
@@ -504,11 +310,6 @@ has_msgid_dupes(Hits) ->
 %%====================================================================
 %% Ordering, paging
 %%====================================================================
-
-cursor_order(undefined, _) -> ok;
-cursor_order({Revision, _}, Revision) when is_binary(Revision) -> ok;
-cursor_order(After, live) when tuple_size(After) =:= 4 -> ok;
-cursor_order(_, _) -> {error, cursor_query_mismatch}.
 
 sort_key(#{keyword_rank := Rank}, #{order := Revision}) when is_binary(Revision) ->
     {Revision, Rank};

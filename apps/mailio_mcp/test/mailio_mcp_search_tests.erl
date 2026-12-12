@@ -51,6 +51,84 @@ run(Args) -> mailio_mcp_search:run(<<"p1">>, Args#{<<"account_ids">> => [<<"fake
 has_text_fetch(Cmds) ->
     lists:any(fun(C) -> re:run(C, <<"BODY.PEEK\\[TEXT\\]">>) =/= nomatch end, Cmds).
 
+conflicting_date_filters_are_rejected_before_search_test() ->
+    with(fun(Srv, _Acc) ->
+        Day = #{<<"on">> => <<"2026-03-10">>, <<"time_zone">> => <<"UTC">>},
+        Before = mailio_fake_imap:commands(Srv),
+        lists:foreach(
+            fun(Key) ->
+                ?assertMatch({error, {bad_argument, _}}, run(Day#{Key => <<"2026-03-10">>}))
+            end,
+            [<<"since">>, <<"before">>]
+        ),
+        ?assertEqual(Before, mailio_fake_imap:commands(Srv)),
+        ?assertMatch({ok, _}, run(Day)),
+        ?assertMatch({ok, _}, run(#{<<"since">> => <<"2026-03-10T00:00:00Z">>}))
+    end).
+
+%% A fixed digest detects dependence on VM atom load order. Also exercise a
+%% cursor signed with the pre-upgrade hash and the live sort key.
+previous_live_cursor_still_pages_test() ->
+    with(fun(_Srv, _Acc) ->
+        Args = #{<<"text">> => <<"invoice">>, <<"limit">> => 1},
+        {ok, #{<<"next_cursor">> := Token, <<"hits">> := [First]}} = run(Args),
+        {ok, #{
+            <<"q">> := <<"8406250bb0eb4b628a6aa436c7229c718f8c721f29887a7cb05f3e5d0d04fe06">>,
+            <<"k">> := Key = [_, <<"fake">>, <<"INBOX">>, _]
+        }} =
+            mailio_mcp_handle:decode(cursor, <<"p1">>, Token),
+        OldFilters = #{
+            mailboxes => [<<"INBOX">>],
+            from => undefined,
+            to => undefined,
+            subject => undefined,
+            text => <<"invoice">>,
+            unread => undefined,
+            has_attachment => undefined,
+            basis => received_at,
+            since => undefined,
+            before => undefined,
+            group_copies => true,
+            max_candidates => 200
+        },
+        OldHash = binary:encode_hex(
+            crypto:hash(sha256, term_to_binary({[<<"fake">>], OldFilters})), lowercase
+        ),
+        OldToken = mailio_mcp_handle:encode(cursor, <<"p1">>, #{<<"q">> => OldHash, <<"k">> => Key}),
+        Page = Args#{<<"limit">> => 2, <<"fields">> => [<<"subject">>]},
+        {ok, #{<<"hits">> := [Second]}} = run(Page#{<<"cursor">> => OldToken}),
+        {ok, #{<<"hits">> := [Second]}} = run(Page#{<<"cursor">> => Token}),
+        ?assertNotEqual(maps:get(<<"handle">>, First), maps:get(<<"handle">>, Second)),
+        ?assertEqual(
+            {error, cursor_query_mismatch},
+            run(Args#{<<"cursor">> => OldToken, <<"unread">> => true})
+        )
+    end).
+
+expired_backend_request_does_no_work_test() ->
+    with(fun(Srv, _Acc) ->
+        {ok, Account} = mailio_mcp_config:account(<<"fake">>),
+        {ok, Plan} = mailio_mcp_search_query:parse(#{}),
+        Filters = mailio_mcp_search_query:for_account(Plan, Account),
+        Opts = #{
+            principal => <<"p1">>,
+            deadline => erlang:monotonic_time(millisecond) - 1,
+            count_only => false,
+            refresh => true
+        },
+        Before = mailio_fake_imap:commands(Srv),
+        lists:foreach(
+            fun(Single) ->
+                ?assertEqual(
+                    {error, {unavailable, <<"timeout">>}},
+                    mailio_mcp_search_backend:run(Account, Filters, Opts, Single)
+                )
+            end,
+            [true, false]
+        ),
+        ?assertEqual(Before, mailio_fake_imap:commands(Srv))
+    end).
+
 %% A refused metadata FETCH is an error for the account, not a complete,
 %% empty result.
 meta_fetch_refusal_is_an_error_test() ->

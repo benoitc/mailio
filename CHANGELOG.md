@@ -18,6 +18,10 @@
 
 #### Fixed
 
+- New search cursors keep the same query identity after the service restarts. An older cursor can still be used when its original query identity can be verified.
+
+- A search that mixes a single calendar day with an explicit date range now asks you to choose one. Previously the range was silently ignored.
+
 - Building the MCP server now uses the published MCP library from Hex, so the build no longer needs a checkout of that library.
 
 - Reading a message now rejects IMAP metadata for a different message, including an unsolicited flag update (RFC 3501 section 6.4.8).
