@@ -5,7 +5,7 @@
 -module(mailio_mcp_shadow).
 -behaviour(gen_server).
 
--export([start_link/0, offer/7, status/0, document/1, document_fields/1, request_build/3]).
+-export([start_link/0, offer/7, status/0, document/1, document_fields/1, request_build/3, changed/3]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 start_link() -> gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
@@ -53,13 +53,19 @@ slot(Id) ->
 
 %% The same one-shot slot bounds persistent backfills.
 request_build(P, Id, Box) ->
-    Key = {build, Id, Box},
-    case ets:lookup(?MODULE, Key) of
-        [{Key, Alias}] ->
+    notify({build, Id, Box}, P).
+
+%% A change during a build can reserve one follow-up inventory check.
+changed(P, Id, Box) ->
+    notify({changed, Id, Box}, P).
+
+notify(Key, P) ->
+    try ets:lookup_element(?MODULE, Key, 2) of
+        Alias ->
             _ = Alias ! {build, Alias, P},
-            ok;
-        [] ->
             ok
+    catch
+        error:badarg -> ok
     end.
 
 %% Only counts and elapsed time are retained between samples.
@@ -78,13 +84,15 @@ init([]) ->
             Max = maps:get(max_messages, Config, 128),
             Batch = maps:get(batch_size, Config, 4),
             Ms = maps:get(deadline_ms, Config, 5000),
+            Periodic = periodic(Config),
             case
-                valid([Id], Batch, Ms) andalso is_integer(Max) andalso Max >= 1 andalso Max =< 256
+                Periodic =/= invalid andalso valid([Id], Batch, Ms) andalso is_integer(Max) andalso
+                    Max >= 1 andalso Max =< 256
             of
                 true ->
                     S = init_worker([Id], Batch, Ms),
                     true = ets:insert(?MODULE, {{keyword, Id, Box}, Max}),
-                    {ok, ready(S#{slot => {build, Id, Box}, max => Max})};
+                    {ok, ready(S#{slot => {build, Id, Box}, max => Max, periodic => Periodic})};
                 false ->
                     {stop, invalid_keyword_config}
             end;
@@ -107,6 +115,15 @@ init([]) ->
             ignore
     end.
 
+periodic(#{reconcile_seconds := Sec, principal := P}) when
+    is_integer(Sec), Sec >= 1, Sec =< 86400, is_binary(P), byte_size(P) > 0
+->
+    {Sec * 1000, P};
+periodic(#{reconcile_seconds := _}) ->
+    invalid;
+periodic(_) ->
+    disabled.
+
 init_worker(Ids, N, Ms) ->
     process_flag(trap_exit, true),
     _ = ets:new(?MODULE, [named_table, protected, {read_concurrency, true}]),
@@ -123,9 +140,33 @@ valid(Ids, N, Ms) ->
         lists:all(fun is_binary/1, Ids).
 
 ready(#{stats := Stats, slot := Key} = S) ->
-    Alias = erlang:alias([reply]),
+    %% Reuse the change slot across worker exit. A notification still in
+    %% transit then reaches the idle owner even if the worker exits first.
+    Alias =
+        case maps:find(pending, S) of
+            {ok, Pending} -> Pending;
+            error -> erlang:alias([reply])
+        end,
+    Clean = maps:without([worker, timer, expired, outcome, pending, again], S),
     true = ets:insert(?MODULE, [{Key, Alias}, {status, Stats#{state => idle}}]),
-    (maps:without([worker, timer, expired, outcome], S))#{alias => Alias}.
+    _ =
+        case Key of
+            {build, Id, Box} ->
+                true = ets:insert(?MODULE, {{changed, Id, Box}, Alias}),
+                case maps:find(again, S) of
+                    {ok, P} -> self() ! {build, Alias, P};
+                    error -> ok
+                end;
+            slot ->
+                ok
+        end,
+    case maps:get(periodic, S, disabled) of
+        disabled ->
+            Clean#{alias => Alias};
+        {Ms, Principal} ->
+            T = erlang:send_after(Ms, self(), {build, Alias, Principal}),
+            Clean#{alias => Alias, poll => T}
+    end.
 
 handle_call(_, _, S) -> {reply, {error, unsupported}, S}.
 handle_cast(_, S) -> {noreply, S}.
@@ -138,7 +179,17 @@ handle_info(
 handle_info(
     {build, Alias, P}, #{alias := Alias, slot := {build, Id, Box}, max := Max, size := N} = S
 ) ->
-    start_work(fun() -> mailio_mcp_keyword:backfill(P, Id, Box, Max, N) end, S);
+    _ =
+        case maps:find(poll, S) of
+            {ok, T} -> erlang:cancel_timer(T);
+            error -> ok
+        end,
+    erlang:unalias(Alias),
+    Pending = erlang:alias([reply]),
+    true = ets:insert(?MODULE, {{changed, Id, Box}, Pending}),
+    start_work(fun() -> mailio_mcp_keyword:backfill(P, Id, Box, Max, N) end, S#{pending => Pending});
+handle_info({build, Pending, P}, #{pending := Pending} = S) ->
+    {noreply, S#{again => P}};
 handle_info({finished, Worker, Outcome}, #{worker := Worker} = S) ->
     {noreply, S#{outcome => Outcome}};
 handle_info({timeout, Timer, Worker}, #{timer := Timer, worker := Worker} = S) ->

@@ -152,6 +152,7 @@ build(Principal, CkptId, OldSnaps, Results) ->
     Expired = [P || {P, {error, checkpoint_expired}} <- Results],
     case Expired of
         [_ | _] ->
+            lists:foreach(fun({A, B}) -> mailio_mcp_shadow:changed(Principal, A, B) end, Expired),
             {error, checkpoint_expired};
         [] ->
             NewSnaps = lists:foldl(
@@ -190,7 +191,11 @@ build(Principal, CkptId, OldSnaps, Results) ->
             Ok = [{P, R} || {P, {ok, R}} <- Out],
             Changed = [{P, R} || {P, R} <- Ok, maps:get(unchanged, R) =:= false],
             lists:foreach(
-                fun({{A, B}, _}) -> mailio_mcp_cache:invalidate_mailbox(A, B) end, Changed
+                fun({{A, B}, _}) ->
+                    mailio_mcp_cache:invalidate_mailbox(A, B),
+                    mailio_mcp_shadow:changed(Principal, A, B)
+                end,
+                Changed
             ),
             Base = #{
                 <<"checkpoint">> => Token,

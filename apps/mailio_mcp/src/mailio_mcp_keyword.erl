@@ -154,11 +154,7 @@ backfill(P, Id, Box, Max, Batch) ->
     {ok, #{incoming := #{protocol := imap}} = Account} = mailio_mcp_config:account(Id),
     Scope = scope(Account, Box),
     {ok, UV, All} = mailio_mcp_imap:keyword_inventory(Account, Box, Max),
-    {Metadata, Index} =
-        case load(Scope) of
-            {ok, UV, Known, Old} -> {Known, Old};
-            _ -> {#{}, barrel_vectordb_bm25:new()}
-        end,
+    {Metadata, Index, Source} = resume(Scope, UV),
     Held = lists:sort(maps:keys(Metadata)),
     Keep = maps:with(All, Metadata),
     Clean = lists:foldl(
@@ -167,12 +163,11 @@ backfill(P, Id, Box, Max, Batch) ->
         ordsets:subtract(Held, All)
     ),
     Missing = ordsets:subtract(All, Held),
-    %% Saving each batch makes a killed worker resumable. An incomplete
-    %% checkpoint cannot serve because its UID inventory differs.
+    %% Only the background worker reads staged batches. Searches keep using
+    %% the published file, subject to the live inventory check.
     Batches = batches(Missing, Batch, length(Missing)),
     Fetch = fun(Uid, {Docs, I}) ->
-        ok = mailio_mcp_authz:check(P, Id, read),
-        {ok, Account} = mailio_mcp_config:account(Id),
+        ok = check_access(P, Account),
         Loc = #{mailbox => Box, uv => UV, uid => Uid},
         {ok, Doc} = mailio_mcp_imap:read_message(Account, Loc, #{
             limit => 4096, strict_index => true
@@ -187,17 +182,41 @@ backfill(P, Id, Box, Max, Batch) ->
     end,
     Write = fun(Us, Acc) ->
         {Docs, Ix} = lists:foldl(Fetch, Acc, Us),
+        ok = check_access(P, Account),
         ok = save(Scope, UV, Docs, Ix),
         {Docs, Ix}
     end,
-    case Batches of
-        [] ->
-            ok = save(Scope, UV, Keep, Clean);
+    case Source =:= published andalso Held =:= All of
+        true ->
+            ok;
         _ ->
-            _ = lists:foldl(Write, {Keep, Clean}, Batches),
-            ok
+            _ =
+                case Batches of
+                    [] -> Write([], {Keep, Clean});
+                    _ -> lists:foldl(Write, {Keep, Clean}, Batches)
+                end,
+            ok = check_access(P, Account),
+            {ok, UV, All} = mailio_mcp_imap:keyword_inventory(Account, Box, Max),
+            ok = check_access(P, Account),
+            ok = file:rename(pending(), path())
     end,
-    #{indexed => length(All), fetched => length(Missing)}.
+    #{indexed => length(All), fetched => length(Missing), removed => length(Held) - map_size(Keep)}.
+
+check_access(P, #{id := Id} = Account) ->
+    ok = mailio_mcp_authz:check(P, Id, read),
+    {ok, Account} = mailio_mcp_config:account(Id),
+    ok.
+
+resume(Scope, UV) ->
+    case load(Scope, pending()) of
+        {ok, UV, Docs, Index} ->
+            {Docs, Index, staged};
+        _ ->
+            case load(Scope) of
+                {ok, UV, Docs, Index} -> {Docs, Index, published};
+                _ -> {#{}, barrel_vectordb_bm25:new(), empty}
+            end
+    end.
 
 batches([], _, 0) ->
     [];
@@ -213,10 +232,14 @@ scope(#{id := Id, incoming := In, auth := #{user := User}}, Box) ->
 %% Keep the filename stable across upgrades. The header identifies the format.
 path() -> filename:join([mailio_mcp_config:data_dir(), "imap-keyword", "index.v1"]).
 
-load(Scope) ->
+pending() -> path() ++ ".pending".
+
+load(Scope) -> load(Scope, path()).
+
+load(Scope, File) ->
     %% Ensure BM25's schema atoms are loaded before safe term decoding on a cold VM.
     _ = barrel_vectordb_bm25:new(),
-    case file:open(path(), [read, raw, binary]) of
+    case file:open(File, [read, raw, binary]) of
         {ok, F} ->
             try
                 {ok, Size} = file:position(F, eof),
@@ -239,7 +262,7 @@ load(Scope) ->
     end.
 
 save(Scope, UV, Metadata, Index) ->
-    File = path(),
+    File = pending(),
     ok = filelib:ensure_dir(File),
     ok = file:change_mode(filename:dirname(File), 8#700),
     Bin = term_to_binary({Scope, UV, Metadata, Index}),

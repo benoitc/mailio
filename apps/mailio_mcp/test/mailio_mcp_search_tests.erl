@@ -866,3 +866,103 @@ with_keyword_owner(Fun) ->
 body_reads(Srv, Uid) ->
     Needle = <<"UID FETCH ", (integer_to_binary(Uid))/binary, " (BODY.PEEK[1]">>,
     length([C || C <- mailio_fake_imap:commands(Srv), binary:match(C, Needle) =/= nomatch]).
+change_poll_updates_keyword_index_test() ->
+    with_index(#{}, fun(Srv) ->
+        {ok, #{<<"checkpoint">> := Token}} = mailio_mcp_changes:run(<<"p1">>, #{}),
+        #{last := #{indexed := 2}} = await_shadow(completed, 120),
+        ok = mailio_fake_imap:deliver(Srv, <<"Urgent">>),
+        ok = mailio_fake_imap:expunge(Srv, 100),
+        check_index_after_changes(Srv, Token)
+    end).
+
+check_index_after_changes(Srv, Token) ->
+    {ok, #{<<"unchanged">> := false}} = mailio_mcp_changes:run(<<"p1">>, #{
+        <<"checkpoint">> => Token
+    }),
+    #{last := #{fetched := 1, removed := 1}} = await_runs(2, 120),
+    ?assertEqual(1, body_reads(Srv, 101)),
+    {ok, #{<<"count">> := 1, <<"freshness">> := #{<<"source">> := <<"keyword_index">>}}} =
+        run(#{<<"text">> => <<"urgent">>}),
+    ok = mailio_fake_imap:new_validity(Srv, [<<"New generation">>]),
+    ?assertEqual(
+        {error, checkpoint_expired}, mailio_mcp_changes:run(<<"p1">>, #{<<"checkpoint">> => Token})
+    ),
+    #{last := #{indexed := 1, fetched := 1}} = await_runs(3, 120),
+    {ok, #{<<"count">> := 0}} = run(#{<<"text">> => <<"urgent">>}).
+
+failed_incremental_batch_preserves_published_index_test() ->
+    with_index(#{}, fun(Srv) ->
+        Q = #{<<"text">> => <<"first">>},
+        {ok, _} = run(Q),
+        await_shadow(completed, 120),
+        File = filename:join([mailio_mcp_config:data_dir(), "imap-keyword", "index.v1"]),
+        {ok, Original} = file:read_file(File),
+        ok = mailio_fake_imap:deliver(Srv, <<"Third">>),
+        ok = mailio_fake_imap:deliver(Srv, <<"Fourth">>),
+        ok = mailio_fake_imap:set_failure(Srv, {body, 103}, true),
+        {ok, _} = run(Q),
+        await_shadow(failed, 120),
+        ?assertEqual({ok, Original}, file:read_file(File)),
+        ok = mailio_fake_imap:set_failure(Srv, {body, 103}, false),
+        {ok, _} = run(Q),
+        #{last := #{indexed := 4, fetched := 1}} = await_runs(2, 120),
+        ?assertEqual(1, body_reads(Srv, 102))
+    end).
+
+periodic_keyword_reconcile_test_() ->
+    {timeout, 10, fun() ->
+        with_index(#{reconcile_seconds => 1, principal => <<"p1">>}, fun(Srv) ->
+            #{last := #{indexed := 2}} = await_runs(1, 150),
+            ok = mailio_fake_imap:deliver(Srv, <<"New arrival">>),
+            #{last := #{indexed := 3, fetched := 1}} = await_runs(2, 150),
+            ?assertEqual(1, body_reads(Srv, 100)),
+            ok = application:set_env(mailio_mcp, principals, []),
+            Before = mailio_fake_imap:commands(Srv),
+            await_shadow(failed, 140),
+            ?assertEqual(Before, mailio_fake_imap:commands(Srv))
+        end)
+    end}.
+
+await_runs(_, 0) ->
+    error({expected_completed_build, mailio_mcp_shadow:status()});
+await_runs(N, Attempts) ->
+    case mailio_mcp_shadow:status() of
+        #{completed := N, state := idle} = Status ->
+            Status;
+        _ ->
+            timer:sleep(20),
+            await_runs(N, Attempts - 1)
+    end.
+
+with_index(Extra, Fun) ->
+    with(fun(Srv, _) ->
+        ok = mailio_fake_imap:set_option(Srv, meta_headers, true),
+        ok = mailio_fake_imap:set_option(Srv, part_one, true),
+        Config = #{
+            mode => imap_keyword, account => <<"fake">>, mailbox => <<"INBOX">>, batch_size => 1
+        },
+        ok = application:set_env(mailio_mcp, search, maps:merge(Config, Extra)),
+        try
+            with_keyword_owner(fun() -> Fun(Srv) end)
+        after
+            application:unset_env(mailio_mcp, search)
+        end
+    end).
+
+busy_index_coalesces_change_notifications_test() ->
+    with_index(#{deadline_ms => 1200}, fun(Srv) ->
+        ok = mailio_fake_imap:set_option(Srv, stall_section, true),
+        Notify = fun() -> mailio_mcp_shadow:changed(<<"p1">>, <<"fake">>, <<"INBOX">>) end,
+        ok = Notify(),
+        await_section(Srv, 50),
+        Owner = whereis(mailio_mcp_shadow),
+        ok = sys:suspend(Owner),
+        try
+            lists:foreach(fun(_) -> Notify() end, lists:seq(1, 500)),
+            ?assertEqual({message_queue_len, 1}, process_info(Owner, message_queue_len)),
+            ok = mailio_fake_imap:set_option(Srv, stall_section, false)
+        after
+            ok = sys:resume(Owner)
+        end,
+        #{timed_out := 1, last := #{indexed := 2}} = await_runs(1, 175)
+    end).

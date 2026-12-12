@@ -21,7 +21,7 @@ The example shows the default limits. You can set the mailbox limit from 1 to 25
 
 ## Search and check coverage
 
-Run `mail_search` with a text query and the configured account and mailbox. A fresh installation serves the live response and starts a read-only backfill. Each completed batch saves its progress. A later eligible search can resume after a timeout or restart. A count-only call can use a ready index and never starts a backfill. Each checkpoint replaces the previous snapshot. If it is missing or fails the checksum on restart, the next eligible search starts rebuilding.
+Run `mail_search` with a text query and the configured account and mailbox. A fresh installation serves the live response and starts a read-only backfill. Each completed batch saves its progress. A later eligible search can resume after a timeout or restart. A count-only call can use a ready index and never starts a backfill. The worker saves batches in a separate pending file. It publishes the new index only after a second complete UID listing matches the first listing and the mailbox generation. A failed fetch leaves the last published index intact. Allow disk space for the published, pending and temporary files, up to 32 MiB each. If it is missing or fails the checksum on restart, the next eligible search starts rebuilding.
 
 Check `freshness.source` in the response. A value of `keyword_index` means the service ranked matches from the persisted index and fetched current metadata from IMAP. It verifies the complete UID inventory and mailbox generation before returning the results. After a delivery, expunge or generation change, live search covers the gap while the index catches up. A mailbox over the configured limit stays on live search. If the ordering or indexed inventory changes while paging, restart the query from the first page.
 
@@ -36,6 +36,19 @@ IMAP checks addresses, subjects and read flags against the current mailbox. The 
 To see why a result matched, include `"excerpt"` in `fields`. The excerpt shows up to 160 characters around a matching keyword in the subject, an address or an attachment name. If those fields have no match, the service reads the indexed portion of the body again without marking the message as read. If it cannot verify a match before the search deadline, you still get the hit. Treat excerpts marked `excerpt_untrusted` as mail content.
 
 In an Erlang shell, `mailio_mcp_shadow:status()` shows completion, failure and timeout counts. The most recent completed backfill reports how many messages it indexed and how many it fetched that time. A body that cannot be read can prevent full coverage.
+
+## Keep the index current
+
+When you call `mail_changes`, a baseline, a reported change or a mailbox generation reset schedules a background check for the configured mailbox. The check compares a complete UID listing with saved progress. It reads bodies only for missing UIDs, drops expunged entries and starts over if UIDVALIDITY changed. Flag filters use live IMAP flags. Several notifications during one check request a single follow-up. If a check fails, the next eligible search or change notification can retry it.
+
+For unattended retries, add both settings below to the search map and restart. Choose a principal with read access to the configured account.
+
+```erlang
+principal => <<"reader">>,
+reconcile_seconds => 300
+```
+
+The interval is 1 to 86,400 seconds. The first check starts after that interval and each completed attempt restarts the timer. Remove the interval to stop scheduled checks. Each attempt uses the same worker deadline and mailbox limit as a search-triggered build. Check `mailio_mcp_shadow:status()` for the latest successful worker's indexed, fetched and removed counts.
 
 ## Stop the prototype
 

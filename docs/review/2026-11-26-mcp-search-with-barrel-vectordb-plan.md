@@ -759,6 +759,10 @@ Exit criteria:
 
 ### Phase 3: incremental indexing and repair
 
+The single-mailbox prototype now uses change notifications and optional periodic checks to reconcile its bounded UID inventory. It stages incremental batches separately, checks the generation and UID list again before publishing, and coalesces notifications into one follow-up. Read flags are checked live. Each trigger gets one attempt. A later trigger resumes saved work. [Configure scheduled checks](../../apps/mailio_mcp/doc/keyword-search.md#keep-the-index-current)
+
+Operator pause and rebuild controls, lag reporting and larger mailbox support remain open.
+
 Deliver:
 
 - change-driven add, update, remove, and reset handling;
