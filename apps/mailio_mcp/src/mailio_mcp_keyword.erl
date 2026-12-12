@@ -4,9 +4,17 @@
 %%% @doc An opt-in keyword index for one IMAP mailbox. A snapshot contains
 %%% BM25 term frequencies, dates and attachment counts. Inventory equality is checked on use.
 -module(mailio_mcp_keyword).
--export([lookup/4, backfill/5, excerpts/3]).
+-behaviour(mailio_mcp_search_backend).
+-export([search/3, lookup/4, backfill/5, excerpts/3]).
 
 -define(MAX_FILE, 33554432).
+
+search(Account, Filters, #{principal := P, count_only := CountOnly}) ->
+    case lookup(P, Account, Filters, CountOnly) of
+        {ok, Hits, Info, Revision} -> {ok, Hits, Info, {keyword, Revision}};
+        live -> {use_live, default};
+        fallback -> {use_live, refresh}
+    end.
 
 lookup(
     P,

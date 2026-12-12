@@ -53,6 +53,8 @@ You start at `mailio_mcp_tools`, which holds the tool catalog and passes each ca
 4. **Bounded output.** `mailio_mcp_budget` keeps a result under 20 hits and 8 KiB, shortening fields first and then dropping hits, and returns a cursor when it cut something.
 5. **State.** `mailio_mcp_store` keeps what must survive a restart (checkpoints, drafts, send records). `mailio_mcp_cache` keeps what can be fetched again.
 
+When you change search, start with `mailio_mcp_search_query`. It normalizes the time window, mailbox set and filters used by both search backends and checks cursor compatibility. `mailio_mcp_search_backend` passes the same per-account filters and request deadline to live or keyword search. A ready keyword index can serve a single eligible mailbox. An index that needs rebuilding requests a fresh live read. The tool still handles cross-account merging, copy grouping and page size.
+
 Sending goes through `mailio_mcp_draft` and `mailio_mcp_send`. A send is recorded before the connection opens, runs in a supervised worker with a time limit and a cap on how many run at once, and ends as `accepted`, `rejected`, `failed_temporary` or `outcome_unknown`. `outcome_unknown` is never retried automatically, because the message body may already have gone out. [The design notes](../apps/mailio_mcp/doc/design.md) give the reasons for the rest.
 
 Supervision: `mailio_mcp_sup` starts the store, the cache, the send server and the send workers, in that order. If one restarts, everything after it restarts too, so a restarted send server never leaves a worker behind.
