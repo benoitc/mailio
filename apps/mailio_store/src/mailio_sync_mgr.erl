@@ -739,11 +739,7 @@ do_reconcile(ImapName, #state{mailbox_map = Map} = State) ->
             run_reconcile(ImapName, LocalId, State)
     end.
 
-run_reconcile(
-    ImapName,
-    LocalId,
-    #state{adapter = Adapter, conn = Conn, db = Db, account_id = AccountId} = State
-) ->
+run_reconcile(ImapName, LocalId, #state{adapter = Adapter, conn = Conn} = State) ->
     case erlang:function_exported(Adapter, list_uids, 2) of
         false ->
             {{error, not_supported}, State};
