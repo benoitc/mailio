@@ -6,6 +6,7 @@
 -behaviour(gen_server).
 
 -export([start_link/0, offer/7, status/0, document/1, document_fields/1, request_build/3, changed/3]).
+-export([pause/0, resume/1, refresh/1, rebuild/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 start_link() -> gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
@@ -68,13 +69,45 @@ notify(Key, P) ->
         error:badarg -> ok
     end.
 
-%% Only counts and elapsed time are retained between samples.
+%% Local operator calls. Only the owner can start or cancel the single writer.
+pause() -> control(pause).
+resume(P) -> control({resume, P}).
+refresh(P) -> control({refresh, P}).
+rebuild(P) -> control({rebuild, P}).
+
+control(Request) ->
+    try
+        gen_server:call(?MODULE, Request)
+    catch
+        exit:{noproc, _} -> {error, disabled};
+        exit:{timeout, _} -> {error, timeout}
+    end.
+
+%% Timestamps and counts describe the current owner lifetime. Never return
+%% the principal, account configuration, worker exception or message data.
 status() ->
     try
-        ets:lookup_element(?MODULE, status, 2)
+        elapsed(ets:lookup_element(?MODULE, status, 2))
     catch
         error:badarg -> disabled
     end.
+
+elapsed(#{queued := _} = Stats) ->
+    Now = erlang:monotonic_time(second),
+    Age =
+        case maps:find(verified, Stats) of
+            {ok, At} -> Now - At;
+            error -> unknown
+        end,
+    Lag =
+        case maps:find(outstanding, Stats) of
+            {ok, Since} -> Now - Since;
+            error when Age =:= unknown -> unknown;
+            error -> 0
+        end,
+    (maps:without([verified, outstanding], Stats))#{age_seconds => Age, lag_seconds => Lag};
+elapsed(Stats) ->
+    Stats.
 
 init([]) ->
     case application:get_env(mailio_mcp, search, #{}) of
@@ -90,7 +123,8 @@ init([]) ->
                     Max >= 1 andalso Max =< 256
             of
                 true ->
-                    S = init_worker([Id], Batch, Ms),
+                    #{stats := Counts} = S0 = init_worker([Id], Batch, Ms),
+                    S = S0#{stats => Counts#{queued => false}},
                     true = ets:insert(?MODULE, {{keyword, Id, Box}, Max}),
                     {ok, ready(S#{slot => {build, Id, Box}, max => Max, periodic => Periodic})};
                 false ->
@@ -168,7 +202,59 @@ ready(#{stats := Stats, slot := Key} = S) ->
             Clean#{alias => Alias, poll => T}
     end.
 
-handle_call(_, _, S) -> {reply, {error, unsupported}, S}.
+handle_call(_, _, #{slot := slot} = S) ->
+    {reply, {error, unsupported}, S};
+handle_call(_, _, #{pausing := _} = S) ->
+    {reply, {error, busy}, S};
+handle_call(pause, From, S) ->
+    pause_worker(From, S);
+handle_call({Mode, P}, _, #{slot := {build, Id, _}} = S) when
+    (Mode =:= refresh orelse Mode =:= resume orelse Mode =:= rebuild) andalso is_binary(P)
+->
+    case mailio_mcp_authz:check(P, Id, read) of
+        ok -> operator_build(Mode, P, S);
+        Error -> {reply, Error, S}
+    end;
+handle_call(_, _, S) ->
+    {reply, {error, unsupported}, S}.
+
+operator_build(_, _, #{worker := _} = S) ->
+    {reply, {error, busy}, S};
+operator_build(resume, P, #{paused := true} = S) ->
+    operator_build(refresh, P, ready(maps:remove(paused, S)));
+operator_build(resume, _, S) ->
+    {reply, {error, already_running}, S};
+operator_build(_, _, #{paused := true} = S) ->
+    {reply, {error, paused}, S};
+operator_build(Mode, P, S) ->
+    {noreply, Next} = build(Mode, P, S),
+    {reply, ok, Next}.
+
+pause_worker(From, #{slot := {build, Id, Box} = Key} = S) ->
+    ok = cancel_poll(S),
+    true = ets:delete(?MODULE, Key),
+    true = ets:delete(?MODULE, {changed, Id, Box}),
+    lists:foreach(fun erlang:unalias/1, maps:values(maps:with([alias, pending], S))),
+    Stopped = maps:without([alias, pending, again, poll], S),
+    case maps:find(worker, S) of
+        {ok, Worker} ->
+            exit(Worker, kill),
+            {noreply, Stopped#{pausing => From}};
+        error ->
+            {reply, ok, paused(Stopped)}
+    end.
+
+paused(#{stats := Stats} = S) ->
+    Counts = Stats#{queued => false},
+    true = ets:insert(?MODULE, {status, Counts#{state => paused}}),
+    (maps:without([pausing, worker, timer, expired, outcome], S))#{paused => true, stats => Counts}.
+
+cancel_poll(#{poll := Timer}) ->
+    _ = erlang:cancel_timer(Timer),
+    ok;
+cancel_poll(_) ->
+    ok.
+
 handle_cast(_, S) -> {noreply, S}.
 
 handle_info(
@@ -176,34 +262,59 @@ handle_info(
     #{alias := Alias, slot := slot, size := N, accounts := Accounts} = S
 ) when is_map_key(Id, Accounts) ->
     start_work(fun() -> compare(P, Id, Box, T, K, Live, N) end, S);
-handle_info(
-    {build, Alias, P}, #{alias := Alias, slot := {build, Id, Box}, max := Max, size := N} = S
-) ->
-    _ =
-        case maps:find(poll, S) of
-            {ok, T} -> erlang:cancel_timer(T);
-            error -> ok
-        end,
-    erlang:unalias(Alias),
-    Pending = erlang:alias([reply]),
-    true = ets:insert(?MODULE, {{changed, Id, Box}, Pending}),
-    start_work(fun() -> mailio_mcp_keyword:backfill(P, Id, Box, Max, N) end, S#{pending => Pending});
-handle_info({build, Pending, P}, #{pending := Pending} = S) ->
+handle_info({build, Alias, P}, #{alias := Alias, slot := {build, _, _}} = S) ->
+    build(refresh, P, S);
+handle_info({build, Pending, P}, #{pending := Pending, stats := Stats} = S) ->
+    true = ets:insert(?MODULE, {status, Stats#{state => running, queued => true}}),
     {noreply, S#{again => P}};
 handle_info({finished, Worker, Outcome}, #{worker := Worker} = S) ->
     {noreply, S#{outcome => Outcome}};
 handle_info({timeout, Timer, Worker}, #{timer := Timer, worker := Worker} = S) ->
     exit(Worker, kill),
     {noreply, S#{expired => true}};
+handle_info({'EXIT', Worker, _}, #{worker := Worker, pausing := From, timer := Timer} = S) ->
+    _ = erlang:cancel_timer(Timer),
+    Next = paused(S),
+    gen_server:reply(From, ok),
+    {noreply, Next};
 handle_info(
     {'EXIT', Worker, Reason},
     #{worker := Worker, timer := Timer, expired := Expired, stats := Stats} = S
 ) ->
     _ = erlang:cancel_timer(Timer),
-    Counts = record(Expired, Reason, maps:get(outcome, S, failed), Stats),
-    {noreply, ready(S#{stats => Counts})};
+    {Outcome, Counts} = record(Expired, Reason, maps:get(outcome, S, failed), Stats),
+    {noreply, ready(S#{stats => measured(Outcome, Counts, S)})};
 handle_info(_, S) ->
     {noreply, S}.
+
+build(
+    Mode, P, #{alias := Alias, slot := {build, Id, Box}, max := Max, size := N, stats := Stats} = S
+) ->
+    ok = cancel_poll(S),
+    _ = erlang:unalias(Alias),
+    Pending = erlang:alias([reply]),
+    true = ets:insert(?MODULE, {{changed, Id, Box}, Pending}),
+    Since = maps:get(outstanding, Stats, erlang:monotonic_time(second)),
+    Counts = Stats#{outstanding => Since, queued => false},
+    start_work(
+        fun() -> mailio_mcp_keyword:backfill(P, Id, Box, Max, N, Mode) end,
+        S#{pending => Pending, stats => Counts}
+    ).
+
+measured(_, Counts, #{slot := slot}) ->
+    Counts;
+measured(Outcome, Counts, _) when Outcome =/= completed ->
+    Counts#{last_outcome => Outcome};
+measured(completed, Counts, S) ->
+    Fresh = Counts#{
+        verified => erlang:monotonic_time(second),
+        last_success_at => erlang:system_time(second),
+        last_outcome => completed
+    },
+    case maps:is_key(again, S) of
+        true -> Fresh#{queued => true};
+        false -> maps:remove(outstanding, Fresh)
+    end.
 
 start_work(Fun, #{slot := Key, timeout := Ms, stats := Stats} = S) ->
     true = ets:delete(?MODULE, Key),
@@ -223,11 +334,11 @@ start_work(Fun, #{slot := Key, timeout := Ms, stats := Stats} = S) ->
     {noreply, (maps:remove(alias, S))#{worker => Worker, timer => Timer, expired => false}}.
 
 record(true, _, _, Stats) ->
-    maps:update_with(timed_out, fun incr/1, Stats);
+    {timed_out, maps:update_with(timed_out, fun incr/1, Stats)};
 record(false, normal, Result, Stats) when is_map(Result) ->
-    (maps:update_with(completed, fun incr/1, Stats))#{last => Result};
+    {completed, (maps:update_with(completed, fun incr/1, Stats))#{last => Result}};
 record(false, _, _, Stats) ->
-    maps:update_with(failed, fun incr/1, Stats).
+    {failed, maps:update_with(failed, fun incr/1, Stats)}.
 
 incr(N) -> N + 1.
 

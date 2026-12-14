@@ -5,7 +5,7 @@
 %%% BM25 term frequencies, dates and attachment counts. Inventory equality is checked on use.
 -module(mailio_mcp_keyword).
 -behaviour(mailio_mcp_search_backend).
--export([search/3, lookup/4, backfill/5, excerpts/3]).
+-export([search/3, lookup/4, backfill/5, backfill/6, excerpts/3]).
 
 -define(MAX_FILE, 33554432).
 
@@ -150,11 +150,25 @@ schedule(P, Id, Box, false) ->
     fallback.
 
 backfill(P, Id, Box, Max, Batch) ->
+    backfill(P, Id, Box, Max, Batch, refresh).
+
+backfill(P, Id, Box, Max, Batch, Mode) ->
     ok = mailio_mcp_authz:check(P, Id, read),
     {ok, #{incoming := #{protocol := imap}} = Account} = mailio_mcp_config:account(Id),
     Scope = scope(Account, Box),
     {ok, UV, All} = mailio_mcp_imap:keyword_inventory(Account, Box, Max),
-    {Metadata, Index, Source} = resume(Scope, UV),
+    %% An empty staged generation records the rebuild even if the first
+    %% body fails. A later refresh resumes it without replacing the active file.
+    {Metadata, Index, Source} =
+        case Mode of
+            rebuild ->
+                ok = check_access(P, Account),
+                Fresh = barrel_vectordb_bm25:new(),
+                ok = save(Scope, UV, #{}, Fresh),
+                {#{}, Fresh, staged};
+            refresh ->
+                resume(Scope, UV)
+        end,
     Held = lists:sort(maps:keys(Metadata)),
     Keep = maps:with(All, Metadata),
     Clean = lists:foldl(
