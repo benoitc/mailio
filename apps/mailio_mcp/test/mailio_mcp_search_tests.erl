@@ -964,5 +964,79 @@ busy_index_coalesces_change_notifications_test() ->
         after
             ok = sys:resume(Owner)
         end,
-        #{timed_out := 1, last := #{indexed := 2}} = await_runs(1, 175)
+        #{timed_out := 1, last := #{indexed := 2}, lag_seconds := 0} = await_runs(1, 175)
+    end).
+
+keyword_pause_stops_active_and_queued_work_test() ->
+    with_index(#{}, fun(Srv) ->
+        P = <<"p1">>,
+        ok = mailio_fake_imap:set_option(Srv, stall_section, true),
+        ok = mailio_mcp_shadow:rebuild(P),
+        await_section(Srv, 50),
+        ok = mailio_mcp_shadow:changed(P, <<"fake">>, <<"INBOX">>),
+        _ = sys:get_state(mailio_mcp_shadow),
+        ?assertMatch(#{state := running, queued := true}, mailio_mcp_shadow:status()),
+        ?assertEqual({error, busy}, mailio_mcp_shadow:rebuild(P)),
+        ok = mailio_mcp_shadow:pause(),
+        ok = mailio_mcp_shadow:pause(),
+        ?assertMatch(#{state := paused, queued := false}, mailio_mcp_shadow:status()),
+        ?assertEqual({error, paused}, mailio_mcp_shadow:rebuild(P)),
+        ok = mailio_fake_imap:set_option(Srv, stall_section, false),
+        ok = mailio_mcp_shadow:changed(P, <<"fake">>, <<"INBOX">>),
+        {ok, #{<<"freshness">> := #{<<"source">> := <<"server">>}}} = run(#{
+            <<"text">> => <<"first">>
+        }),
+        ?assertEqual({error, unknown_account}, mailio_mcp_shadow:resume(<<"denied">>)),
+        ?assertMatch(#{state := paused}, mailio_mcp_shadow:status()),
+        ok = mailio_mcp_shadow:resume(P),
+        #{
+            last := #{indexed := 2},
+            last_success_at := At,
+            age_seconds := Age,
+            lag_seconds := 0,
+            queued := false
+        } = await_runs(1, 150),
+        ?assert(is_integer(At) andalso Age >= 0),
+        ?assertEqual(2, body_reads(Srv, 100))
+    end).
+
+keyword_rebuild_preserves_active_index_and_resumes_test() ->
+    with_index(#{}, fun(Srv) ->
+        P = <<"p1">>,
+        Q = #{<<"text">> => <<"first">>},
+        {ok, _} = run(Q),
+        #{last_success_at := At} = await_runs(1, 120),
+        ?assertEqual({error, unknown_account}, mailio_mcp_shadow:rebuild(<<"denied">>)),
+        ok = mailio_fake_imap:set_failure(Srv, {body, 101}, true),
+        ok = mailio_mcp_shadow:rebuild(P),
+        #{last_success_at := At, last_outcome := failed, lag_seconds := Lag} = await_shadow(
+            failed, 120
+        ),
+        ?assert(is_integer(Lag) andalso Lag >= 0),
+        ?assertEqual(2, body_reads(Srv, 100)),
+        {ok, #{<<"count">> := 1, <<"freshness">> := #{<<"source">> := <<"keyword_index">>}}} = run(
+            Q
+        ),
+        ok = mailio_fake_imap:set_failure(Srv, {body, 101}, false),
+        ok = mailio_mcp_shadow:refresh(P),
+        #{last := #{fetched := 1}, last_outcome := completed} = await_runs(2, 150),
+        ?assertEqual(2, body_reads(Srv, 100)),
+        ?assertEqual(3, body_reads(Srv, 101))
+    end).
+
+index_controls_require_keyword_mode_test() ->
+    ?assertEqual({error, disabled}, mailio_mcp_shadow:pause()),
+    with_shadow([<<"fake">>], 2000, fun() ->
+        ?assertEqual({error, unsupported}, mailio_mcp_shadow:rebuild(<<"p1">>)),
+        ?assertEqual({error, unsupported}, mailio_mcp_shadow:pause())
+    end).
+
+paused_index_ignores_periodic_checks_test() ->
+    with_index(#{principal => <<"p1">>, reconcile_seconds => 1}, fun(Srv) ->
+        #{age_seconds := unknown, lag_seconds := unknown} = mailio_mcp_shadow:status(),
+        ok = mailio_mcp_shadow:pause(),
+        Before = mailio_fake_imap:commands(Srv),
+        timer:sleep(1150),
+        ?assertEqual(Before, mailio_fake_imap:commands(Srv)),
+        ?assertMatch(#{state := paused, completed := 0}, mailio_mcp_shadow:status())
     end).

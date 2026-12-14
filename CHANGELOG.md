@@ -6,6 +6,8 @@
 
 #### Added
 
+- You can pause, resume, refresh and rebuild the IMAP keyword index from the Erlang shell. Status shows the age of the last successful check and how long work has been outstanding.
+
 - Change checks now refresh the optional IMAP keyword index in the background. You can also schedule regular checks. An interrupted update keeps the previous index and resumes from the last saved batch.
 
 - Ranked keyword searches can show the subject, address, attachment name or body passage that matched. Requested excerpts are marked as untrusted mail content.

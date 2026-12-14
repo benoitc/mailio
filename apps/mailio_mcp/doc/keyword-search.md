@@ -50,6 +50,24 @@ reconcile_seconds => 300
 
 The interval is 1 to 86,400 seconds. The first check starts after that interval and each completed attempt restarts the timer. Remove the interval to stop scheduled checks. Each attempt uses the same worker deadline and mailbox limit as a search-triggered build. Check `mailio_mcp_shadow:status()` for the latest successful worker's indexed, fetched and removed counts.
 
+## Operate the index from an Erlang shell
+
+Run these calls on the MCP node. Replace `<<"reader">>` with a principal that has read access to the configured mailbox account.
+
+| Call | Effect |
+|---|---|
+| `mailio_mcp_shadow:status().` | Show the worker state, queued work, last successful check and aggregate counts. |
+| `mailio_mcp_shadow:pause().` | Stop the active worker, discard queued work and cancel the periodic check. Searches can still use a verified index or live mail. |
+| `mailio_mcp_shadow:resume(<<"reader">>).` | Leave the paused state and start a refresh immediately. |
+| `mailio_mcp_shadow:refresh(<<"reader">>).` | Check the current inventory and resume any staged work. |
+| `mailio_mcp_shadow:rebuild(<<"reader">>).` | Start a fresh staged index and reread every message, including messages already indexed. |
+
+An `ok` reply from resume, refresh or rebuild means the worker started. Check `state` and `last_outcome` for completion. If a worker is busy, wait for it to finish or pause it. Pause lasts until resume or an owner restart. To leave indexing off across restarts, remove the search setting.
+
+If a rebuild fails after staging begins, use refresh to retry from the saved batch. Calling rebuild again starts from the beginning. The previous published index remains available whenever its live inventory check succeeds.
+
+`last_success_at` is the Unix time in seconds of the most recent successful inventory check. `age_seconds` measures time since that success. `lag_seconds` measures time since the first outstanding attempt began, including retries. It returns to zero after a successful check with no queued follow-up. Changes the service has yet to observe can be older. On owner restart these measurements start at `unknown` until the worker has timing data.
+
 ## Stop the prototype
 
 Remove the setting and restart to return to live search. To erase the searchable terms, stop the service and remove the `imap-keyword` subdirectory of its data directory and any retained backups. That subdirectory contains the index snapshot and, after an interrupted write, may also contain a temporary snapshot.
