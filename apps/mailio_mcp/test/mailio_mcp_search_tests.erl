@@ -1040,3 +1040,20 @@ paused_index_ignores_periodic_checks_test() ->
         ?assertEqual(Before, mailio_fake_imap:commands(Srv)),
         ?assertMatch(#{state := paused, completed := 0}, mailio_mcp_shadow:status())
     end).
+
+keyword_batch_reuses_selection_and_rejects_missing_body_test() ->
+    with_index(#{batch_size => 4}, fun(Srv) ->
+        ok = mailio_fake_imap:set_failure(Srv, {body, 101}, true),
+        ok = mailio_mcp_shadow:refresh(<<"p1">>),
+        #{completed := 0} = await_shadow(failed, 120),
+        ?assertEqual(2, selections(Srv)),
+        ok = mailio_fake_imap:set_failure(Srv, {body, 101}, false),
+        ok = mailio_mcp_shadow:refresh(<<"p1">>),
+        #{last := #{indexed := 2, fetched := 2}} = await_runs(1, 120),
+        ?assertEqual(5, selections(Srv)),
+        ?assertEqual(2, body_reads(Srv, 100)),
+        ?assertEqual(2, body_reads(Srv, 101))
+    end).
+
+selections(Srv) ->
+    length([ok || <<"EXAMINE ", _/binary>> <- mailio_fake_imap:commands(Srv)]).

@@ -17,7 +17,7 @@ Add the following entry to the `mailio_mcp` section of your configuration and re
 }}
 ```
 
-The example shows the default limits. You can set the mailbox limit from 1 to 256 messages, the checkpoint interval from 1 to 32 messages and the background deadline from 1 to 30,000 milliseconds. Use a smaller checkpoint interval for slow accounts. Only one background worker can read bodies. One request at a time can search the saved index. Other requests can use live search.
+The example shows the default limits. You can set the mailbox limit from 1 to 1,024 messages, the checkpoint interval from 1 to 32 messages and the background deadline from 1 to 30,000 milliseconds. Each batch uses one read-only IMAP connection and reads one message at a time. Try batches of 32 for a larger mailbox to reduce logins. Use smaller batches if the worker times out before it saves progress. The file size limit still applies even when the message count fits. Only one background worker can read bodies. One request at a time can search the saved index. Other requests can use live search.
 
 ## Search and check coverage
 

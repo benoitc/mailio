@@ -180,12 +180,10 @@ backfill(P, Id, Box, Max, Batch, Mode) ->
     %% Only the background worker reads staged batches. Searches keep using
     %% the published file, subject to the live inventory check.
     Batches = batches(Missing, Batch, length(Missing)),
-    Fetch = fun(Uid, {Docs, I}) ->
+    Fetch = fun(Read, Uid, {Docs, I}) ->
         ok = check_access(P, Account),
         Loc = #{mailbox => Box, uv => UV, uid => Uid},
-        {ok, Doc} = mailio_mcp_imap:read_message(Account, Loc, #{
-            limit => 4096, strict_index => true
-        }),
+        {ok, Doc} = Read(Uid),
         Loc = mailio_mcp_view:loc(Doc),
         {_, First} = mailio_mcp_store:observe({imap, Id, Box, UV, Uid}, #{}),
         Fields = maps:with([received_at, sent_at, attachment_count], Doc),
@@ -195,7 +193,10 @@ backfill(P, Id, Box, Max, Batch, Mode) ->
         {Docs#{Uid => Fields#{first_seen_at => First}}, Updated}
     end,
     Write = fun(Us, Acc) ->
-        {Docs, Ix} = lists:foldl(Fetch, Acc, Us),
+        ok = check_access(P, Account),
+        {ok, {Docs, Ix}} = mailio_mcp_imap:with_keyword_reader(Account, Box, UV, fun(Read) ->
+            {ok, lists:foldl(fun(Uid, A) -> Fetch(Read, Uid, A) end, Acc, Us)}
+        end),
         ok = check_access(P, Account),
         ok = save(Scope, UV, Docs, Ix),
         {Docs, Ix}
@@ -206,8 +207,11 @@ backfill(P, Id, Box, Max, Batch, Mode) ->
         _ ->
             _ =
                 case Batches of
-                    [] -> Write([], {Keep, Clean});
-                    _ -> lists:foldl(Write, {Keep, Clean}, Batches)
+                    [] ->
+                        ok = check_access(P, Account),
+                        ok = save(Scope, UV, Keep, Clean);
+                    _ ->
+                        lists:foldl(Write, {Keep, Clean}, Batches)
                 end,
             ok = check_access(P, Account),
             {ok, UV, All} = mailio_mcp_imap:keyword_inventory(Account, Box, Max),

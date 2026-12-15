@@ -761,7 +761,9 @@ Exit criteria:
 
 The single-mailbox prototype now uses change notifications and optional periodic checks to reconcile its bounded UID inventory. It stages incremental batches separately, checks the generation and UID list again before publishing, and coalesces notifications into one follow-up. Read flags are checked live. Each trigger gets one attempt. A later trigger resumes saved work. [Configure scheduled checks](../../apps/mailio_mcp/doc/keyword-search.md#keep-the-index-current)
 
-The [operator controls](../../apps/mailio_mcp/doc/keyword-search.md#operate-the-index-from-an-erlang-shell) pause, resume, refresh and rebuild the index. Status includes the age of the last successful check and elapsed time since outstanding work began. Measuring delivery-to-search latency and supporting larger mailboxes remain open.
+The [operator controls](../../apps/mailio_mcp/doc/keyword-search.md#operate-the-index-from-an-erlang-shell) pause, resume, refresh and rebuild the index. Status includes the age of the last successful check and elapsed time since outstanding work began. The configurable ceiling is now 1,024 messages. The default stays at 128.
+
+On 2026-12-15 the local Dovecot test `larger_keyword_mailbox` took 1,900 ms from the first change poll to indexing 1,021 short synthetic messages in batches of 32. The next three deliveries took 69, 67 and 67 ms from APPEND acknowledgement to a verified ranked result. Each measurement includes an immediate change poll, checking worker completion every 20 ms and running the search. Only the new message needed indexing each time. Message 1,025 triggered live fallback. These three samples exclude any wait for a scheduled poll. Larger bodies, remote servers and mailboxes beyond this ceiling remain unmeasured.
 
 Deliver:
 
