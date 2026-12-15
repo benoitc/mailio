@@ -24,6 +24,7 @@
     center_excerpt/2,
     center_excerpt_at/2,
     keyword_inventory/3,
+    with_keyword_reader/4,
     keyword_hits/5, keyword_hits/7
 ]).
 
@@ -682,33 +683,44 @@ body_part(Parts) ->
 %% Loc: #{mailbox, uv, uid}. Opts: part (id), offset, limit, quoted.
 -spec read_message(map(), map(), map()) -> {ok, map()} | {error, term()}.
 read_message(Account, #{mailbox := Box, uv := UV, uid := Uid}, Opts) ->
+    with_reader(Account, Box, UV, Opts, fun(Read) -> Read(Uid) end).
+
+%% The batch owns this connection until its fold returns. Read one UID at
+%% a time to keep a single message in flight and check access between reads.
+with_keyword_reader(Account, Box, UV, Fun) ->
+    with_reader(Account, Box, UV, #{limit => 4096, strict_index => true}, Fun).
+
+with_reader(Account, Box, UV, Opts, Fun) ->
     with_conn(Account, fun(C) ->
         case examine(C, Box) of
             {ok, #{uv := UV} = Sel} ->
-                case fetch_meta(C, [Uid]) of
-                    {ok, [#{uid := Uid} = M]} ->
-                        Hit = to_hit(Account, Box, Sel, M),
-                        case {maps:get(text, Opts, true), maps:get(strict_index, Opts, false)} of
-                            {false, _} ->
-                                {ok, Hit};
-                            {true, true} when
-                                not is_map_key(headers, M);
-                                not is_map_key(parts, M);
-                                not is_map_key(received_at, M)
-                            ->
-                                {error, incomplete_metadata};
-                            {true, _} ->
-                                add_text(C, Hit, Opts)
-                        end;
-                    _ ->
-                        {error, message_gone}
-                end;
+                Fun(fun(Uid) -> read_selected(C, Account, Box, Sel, Uid, Opts) end);
             {ok, _} ->
                 {error, stale_handle};
             {error, _} = E ->
                 E
         end
     end).
+
+read_selected(C, Account, Box, Sel, Uid, Opts) ->
+    case fetch_meta(C, [Uid]) of
+        {ok, [#{uid := Uid} = M]} ->
+            Hit = to_hit(Account, Box, Sel, M),
+            case {maps:get(text, Opts, true), maps:get(strict_index, Opts, false)} of
+                {false, _} ->
+                    {ok, Hit};
+                {true, true} when
+                    not is_map_key(headers, M);
+                    not is_map_key(parts, M);
+                    not is_map_key(received_at, M)
+                ->
+                    {error, incomplete_metadata};
+                {true, _} ->
+                    add_text(C, Hit, Opts)
+            end;
+        _ ->
+            {error, message_gone}
+    end.
 
 add_text(C, #{uid := Uid, parts := Parts} = Hit, Opts) ->
     Part =

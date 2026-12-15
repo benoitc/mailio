@@ -120,7 +120,7 @@ init([]) ->
             Periodic = periodic(Config),
             case
                 Periodic =/= invalid andalso valid([Id], Batch, Ms) andalso is_integer(Max) andalso
-                    Max >= 1 andalso Max =< 256
+                    Max >= 1 andalso Max =< 1024
             of
                 true ->
                     #{stats := Counts} = S0 = init_worker([Id], Batch, Ms),

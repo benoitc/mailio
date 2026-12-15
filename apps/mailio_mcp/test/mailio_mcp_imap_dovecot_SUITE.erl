@@ -11,6 +11,7 @@
 
 -export([all/0, init_per_suite/1, end_per_suite/1, init_per_testcase/2]).
 -export([
+    larger_keyword_mailbox/1,
     persistent_keyword_index/1,
     keyword_snippets_and_coverage/1,
     shadow_compares_body_matches/1,
@@ -35,6 +36,7 @@
 
 all() ->
     [
+        larger_keyword_mailbox,
         persistent_keyword_index,
         keyword_snippets_and_coverage,
         shadow_compares_body_matches,
@@ -918,3 +920,70 @@ with_keyword_sup(Fun) ->
 keyword_query(Args) ->
     {ok, Result} = mailio_mcp_search:run(<<"reader">>, Args),
     Result.
+
+%% Time from acknowledged APPEND through a change poll to the first
+%% verified ranked result. Timings are observations, not pass thresholds.
+larger_keyword_mailbox(Config) ->
+    with_keyword_config(Config, "large", fun() ->
+        {ok, Search} = application:get_env(mailio_mcp, search),
+        ok = application:set_env(mailio_mcp, search, Search#{max_messages => 1024, batch_size => 32}),
+        with_conn(fun(C) ->
+            lists:foreach(fun(N) -> append_sample(C, <<"archive">>, N) end, lists:seq(1, 1021))
+        end),
+        with_keyword_sup(fun() ->
+            P = <<"reader">>,
+            Start = erlang:monotonic_time(millisecond),
+            {ok, #{<<"checkpoint">> := Token}} = mailio_mcp_changes:run(P, #{}),
+            #{last := #{indexed := 1021, fetched := 1021}} = mailio_mcp_lib:wait_sample(1600),
+            ct:pal("Initial 1021 messages in ~p ms", [erlang:monotonic_time(millisecond) - Start]),
+            with_conn(fun(C) ->
+                lists:foldl(
+                    fun(N, Prev) ->
+                        Term = <<"delivery", (integer_to_binary(N))/binary>>,
+                        append_sample(C, Term, N),
+                        T = erlang:monotonic_time(millisecond),
+                        {ok, #{<<"checkpoint">> := Next, <<"unchanged">> := false}} =
+                            mailio_mcp_changes:run(P, #{<<"checkpoint">> => Prev}),
+                        #{last := #{indexed := N, fetched := 1}} = wait_for_index(N - 1020, 1600),
+                        #{
+                            <<"count">> := 1,
+                            <<"hits">> := [#{<<"subject">> := Term}],
+                            <<"freshness">> := #{<<"source">> := <<"keyword_index">>}
+                        } =
+                            keyword_query(#{<<"text">> => Term}),
+                        ct:pal("Delivery at ~p messages visible in ~p ms", [
+                            N, erlang:monotonic_time(millisecond) - T
+                        ]),
+                        Next
+                    end,
+                    Token,
+                    lists:seq(1022, 1024)
+                ),
+                append_sample(C, <<"overflow">>, 1025)
+            end),
+            #{<<"freshness">> := #{<<"source">> := <<"server">>}} =
+                keyword_query(#{<<"text">> => <<"overflow">>, <<"count_only">> => true})
+        end)
+    end).
+
+wait_for_index(_, 0) ->
+    ct:fail(mailio_mcp_shadow:status());
+wait_for_index(N, Left) ->
+    case mailio_mcp_shadow:status() of
+        #{completed := N} = Status ->
+            Status;
+        #{failed := 0, timed_out := 0} ->
+            timer:sleep(20),
+            wait_for_index(N, Left - 1);
+        Other ->
+            ct:fail(Other)
+    end.
+
+append_sample(C, Subject, N) ->
+    Raw = msg(#{
+        from => <<"billing@example.test">>,
+        to => <<"reader@example.test">>,
+        subject => Subject,
+        body => <<"Invoice reference ", (integer_to_binary(N))/binary>>
+    }),
+    run(C, [<<"APPEND INBOX ">>, {literal, iolist_to_binary(Raw)}]).
